@@ -1100,10 +1100,39 @@ class SBWebSession:
         _, final_url, _, body = self._request(page_path)
         if "/login/" in final_url:
             raise WebAuthExpiredError("Cookie 已失效。")
+        # 1. sb.sb uses <body data-seen="/.../read/" data-seen-csrf="..."> + X-CSRF-Token POST
+        m_seen = re.search(r'data-seen="([^"]+)"', body)
+        if m_seen:
+            seen_url = html_mod.unescape(m_seen.group(1))
+            m_csrf = re.search(r'data-seen-csrf="([^"]*)"', body)
+            csrf_tok = html_mod.unescape(m_csrf.group(1)) if m_csrf else ""
+            headers = {
+                "User-Agent": self.config.effective_user_agent(),
+                "Accept": "application/json, */*",
+                "Cookie": self._current_cookie(),
+                "Referer": abs_url(page_path, self.base_url),
+                "Origin": self.base_url,
+                "X-Requested-With": "XMLHttpRequest",
+            }
+            if csrf_tok:
+                headers["X-CSRF-Token"] = csrf_tok
+            req = urllib.request.Request(abs_url(seen_url, self.base_url), data=b"", headers=headers, method="POST")
+            try:
+                with self._opener.open(req, timeout=self.timeout) as resp:
+                    self._update_cookies(resp.headers)
+            except urllib.error.HTTPError as exc:
+                if exc.code >= 400:
+                    raise WebSessionError(f"标记已读失败（HTTP {exc.code}）") from exc
+            return {"ok": True, "message": "已将全部通知标记为已读"}
+
+        # 2. Fallback: explicit mark-read form (never match /notifications/clear/)
         forms = extract_forms_from_html(body)
-        read_form = next((f for f in forms if "read" in f.action.lower() or "已读" in f.raw_text), None)
+        read_form = next(
+            (f for f in forms if "clear" not in f.action.lower() and ("read" in f.action.lower() or "已读" in f.raw_text)),
+            None,
+        )
         if not read_form:
-            return {"ok": True, "message": "暂无未读通知需要标记"}
+            return {"ok": True, "message": "全部通知已为已读状态"}
         st, _, jdata, _ = self._submit_form(read_form, overrides={}, page_url=page_path, ajax=True)
         if jdata is not None and not jdata.get("ok"):
             raise WebSessionError(str(jdata.get("message") or "标记已读失败"))

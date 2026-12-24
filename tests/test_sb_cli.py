@@ -551,6 +551,35 @@ class TestCookieWebMode(unittest.TestCase):
             self.assertEqual(res.message, "回复成功")
             m_post.assert_called_once_with(30606, "前排支持")
 
+    def test_web_mark_notifications_read_uses_data_seen_csrf(self) -> None:
+        cfg = Config(cookie="__Host-bbs_session=test_sess")
+        client = SBClient(cfg, persist_tokens=False)
+        client._web._cached_me = parse_logged_in_user_html(
+            '<div class="card sidebar-card user-card"><a class="user-name" href="/u/65/">MrBurger</a></div>'
+        )
+        seen_reqs: list[tuple[str, str]] = []
+
+        class _FakeResp:
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake_open(req, timeout=15):
+            seen_reqs.append((req.full_url, req.get_header("X-csrf-token") or ""))
+            return _FakeResp()
+
+        notif_html = '<body data-seen="/notifications/seen/" data-seen-csrf="csrf_tok_99"></body>'
+        with mock.patch.object(client._web, "_request", return_value=(200, "https://sb.sb/u/65/notifications/", {}, notif_html)), mock.patch.object(
+            client._web._opener, "open", side_effect=fake_open
+        ):
+            res = client.mark_notifications_read()
+            self.assertTrue(res.ok)
+            self.assertEqual(seen_reqs, [("https://sb.sb/notifications/seen/", "csrf_tok_99")])
+
 
 if __name__ == "__main__":
     unittest.main()
