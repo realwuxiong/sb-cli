@@ -1,0 +1,368 @@
+"""Unit tests for sb-cli (烧饼论坛 CLI & TUI)."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from sb_cli.auth import (
+    OAuthError,
+    TokenBundle,
+    apply_token_bundle,
+    build_authorize_url,
+    generate_pkce_pair,
+    parse_callback_input,
+)
+from sb_cli.cli import build_parser, main
+from sb_cli.client import (
+    AuthRequiredError,
+    PostingNoticeRequiredError,
+    RateLimitError,
+    SBClient,
+    SBError,
+    ScopeError,
+)
+from sb_cli.config import (
+    Config,
+    append_cli_log,
+    clear_config,
+    get_total_log_bytes,
+    load_config,
+    mask_secret,
+    read_cli_logs,
+    save_config,
+)
+from sb_cli.parsers import (
+    extract_topic_id,
+    html_to_markdown,
+    normalize_forum,
+    normalize_kind,
+    normalize_sort,
+    parse_me_profile,
+    parse_notifications,
+    parse_rss_feed,
+    parse_topic_detail,
+    parse_topic_list,
+)
+from sb_cli.tui import SBApp, detect_env_theme, filter_slash_commands, parse_osc11_theme
+from sb_cli.ui import (
+    render_me_dashboard,
+    render_notifications,
+    render_topic_detail,
+    render_topic_list,
+)
+from sb_cli.updater import extract_version_from_init, is_newer_version
+
+
+class TestConfigAndLogs(unittest.TestCase):
+    def test_save_load_clear_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cfg = Config(
+                client_id="cid_test",
+                access_token="tok_1234567890abcdef",
+                refresh_token="ref_1234567890abcdef",
+                theme="dark",
+                sort_by="post",
+                layout="flat",
+                redirect_port=19999,
+            )
+            save_config(cfg, path=cfg_path)
+            loaded = load_config(path=cfg_path)
+            self.assertEqual(loaded.client_id, "cid_test")
+            self.assertEqual(loaded.access_token, "tok_1234567890abcdef")
+            self.assertEqual(loaded.theme, "dark")
+            self.assertEqual(loaded.sort_by, "post")
+            self.assertEqual(loaded.layout, "flat")
+            self.assertEqual(loaded.redirect_port, 19999)
+            self.assertIn("...", mask_secret(loaded.access_token))
+            self.assertTrue(clear_config(path=cfg_path))
+            self.assertFalse(cfg_path.exists())
+
+    def test_bounded_log_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "sb.log"
+            for i in range(40):
+                append_cli_log("test", "ok", f"line-{i}-" + ("x" * 60), path=log_path, max_total_bytes=1024)
+            self.assertLessEqual(get_total_log_bytes(log_path=log_path), 1024)
+            tail = read_cli_logs(5, path=log_path)
+            self.assertTrue(any("line-39" in ln for ln in tail))
+
+
+class TestOIDCAuth(unittest.TestCase):
+    def test_pkce_and_authorize_url(self) -> None:
+        v, c = generate_pkce_pair()
+        self.assertGreaterEqual(len(v), 43)
+        self.assertNotIn("=", c)
+        url = build_authorize_url(
+            authorization_endpoint="https://sb.sb/oidc/authorize",
+            client_id="my-app",
+            redirect_uri="http://127.0.0.1:18423/callback",
+            code_challenge=c,
+            state="st123",
+        )
+        self.assertIn("code_challenge_method=S256", url)
+        self.assertIn("client_id=my-app", url)
+        self.assertIn("state=st123", url)
+
+    def test_parse_callback_input(self) -> None:
+        code = parse_callback_input("http://127.0.0.1:18423/callback?code=abc999&state=st1", expected_state="st1")
+        self.assertEqual(code, "abc999")
+        self.assertEqual(parse_callback_input("raw_code_only"), "raw_code_only")
+        with self.assertRaises(OAuthError):
+            parse_callback_input("http://127.0.0.1:18423/callback?code=x&state=wrong", expected_state="st1")
+        with self.assertRaises(OAuthError):
+            parse_callback_input("http://127.0.0.1:18423/callback?error=access_denied&error_description=no")
+
+    def test_apply_token_bundle(self) -> None:
+        cfg = Config()
+        bundle = TokenBundle(access_token="at1", refresh_token="rt1", expires_in=900, scope="api:read api:write")
+        apply_token_bundle(cfg, bundle)
+        self.assertEqual(cfg.access_token, "at1")
+        self.assertEqual(cfg.refresh_token, "rt1")
+        self.assertGreater(cfg.token_expires_at, time.time() + 800)
+
+
+class TestParsersAndHTMLToMarkdown(unittest.TestCase):
+    def test_normalizers_and_extractors(self) -> None:
+        self.assertEqual(normalize_forum("水区"), "off-topic")
+        self.assertEqual(normalize_forum("AI"), "ai")
+        self.assertEqual(normalize_forum("全部"), "")
+        self.assertEqual(normalize_kind("今日热议"), "hot")
+        self.assertEqual(normalize_kind("红包"), "redpacket")
+        self.assertEqual(normalize_sort("最新发布"), "post")
+        self.assertEqual(normalize_sort("reply"), "comment")
+        self.assertEqual(extract_topic_id("30606#12"), (30606, 12))
+        self.assertEqual(extract_topic_id("https://sb.sb/t/30606/?reply=5"), (30606, 5))
+
+    def test_html_to_markdown(self) -> None:
+        sample = (
+            '<h2>标题测试</h2>'
+            '<p>你好 <strong>烧饼</strong> 和 <a href="/u/1/">@Showfom</a> '
+            '<img class="twemoji" alt="🎉" src="https://sb.sb.sb/twemoji/1f389.svg"> '
+            '<img class="smoji" alt="狗头" src="https://sb.sb.sb/smoji/doge.webp"></p>'
+            '<blockquote><p>引用一句</p></blockquote>'
+            '<pre><code class="language-python">print(123)</code></pre>'
+            '<p><img src="https://imgcache.net/pic1.webp" alt="截图"></p>'
+        )
+        md, imgs = html_to_markdown(sample, base_url="https://sb.sb")
+        self.assertIn("## 标题测试", md)
+        self.assertIn("**烧饼**", md)
+        self.assertIn("@Showfom", md)
+        self.assertIn("🎉", md)
+        self.assertIn("[狗头]", md)
+        self.assertIn("> 引用一句", md)
+        self.assertIn("```python", md)
+        self.assertIn("print(123)", md)
+        self.assertEqual(len(imgs), 1)
+        self.assertEqual(imgs[0].url, "https://imgcache.net/pic1.webp")
+
+    def test_parse_topic_detail_and_render(self) -> None:
+        payload = {
+            "id": 30606,
+            "title": "测试主题",
+            "url": "/t/30606/",
+            "forum": {"id": 10, "slug": "invest", "name": "投资"},
+            "author": {"uid": 1050, "username": "ER", "level": 16, "level_name": "讨论达人"},
+            "body_html": "<p>主楼正文内容</p>",
+            "created_at": "2026-12-24T01:32:47Z",
+            "reply_count": 2,
+            "floor_count": 1,
+            "view_count": 88,
+            "like_count": 5,
+            "layout": "tree",
+            "floors": [
+                {
+                    "id": 513025,
+                    "no": 1,
+                    "author": {"uid": 5555, "username": "早点睡", "level": 14},
+                    "body_html": "<p>一楼沙发</p>",
+                    "created_at": "2026-12-24T01:33:00Z",
+                    "light_count": 3,
+                    "is_op": False,
+                    "box": {
+                        "total": 1,
+                        "replies": [
+                            {
+                                "id": 513060,
+                                "no": 2,
+                                "parent_no": 1,
+                                "root_no": 1,
+                                "author": {"uid": 1050, "username": "ER"},
+                                "body_html": "<p>楼中楼回复</p>",
+                                "created_at": "2026-12-24T01:35:00Z",
+                                "is_op": True,
+                            }
+                        ],
+                    },
+                }
+            ],
+        }
+        detail = parse_topic_detail(payload)
+        self.assertEqual(detail.topic_id, 30606)
+        self.assertEqual(len(detail.replies), 1)
+        self.assertIsNotNone(detail.replies[0].box)
+        self.assertEqual(len(detail.replies[0].box.replies), 1)
+        rendered = render_topic_detail(detail)
+        self.assertIn("测试主题", rendered)
+        self.assertIn("主楼正文内容", rendered)
+        self.assertIn("楼中楼回复", rendered)
+
+    def test_parse_rss_feed(self) -> None:
+        xml = """<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/">
+          <channel>
+            <item>
+              <title>RSS 测试贴</title>
+              <link>https://sb.sb/t/30766/</link>
+              <description>简介正文</description>
+              <dc:creator>tester</dc:creator>
+              <category>水区</category>
+              <pubDate>Thu, 24 Dec 2026 05:58:47 +0000</pubDate>
+            </item>
+          </channel>
+        </rss>"""
+        items = parse_rss_feed(xml)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].topic_id, 30766)
+        self.assertEqual(items[0].forum_slug, "off-topic")
+        rendered = render_topic_list(items, show_snippet=True)
+        self.assertIn("RSS 测试贴", rendered)
+
+
+class TestClientAndErrors(unittest.TestCase):
+    def test_auto_refresh_on_401(self) -> None:
+        cfg = Config(client_id="cid", access_token="old_tok", refresh_token="rt_1")
+        client = SBClient(cfg, persist_tokens=False)
+
+        calls: list[str] = []
+
+        def fake_raw(url: str, *, method: str = "GET", data=None, headers=None):
+            calls.append(headers.get("Authorization", ""))
+            if len(calls) == 1:
+                return 401, {}, json.dumps({"error": "invalid_token", "error_description": "expired"})
+            return 200, {}, json.dumps({"uid": 42, "username": "wuxiong", "points": 100, "growth": 500})
+
+        with mock.patch.object(client, "_raw_request", side_effect=fake_raw), mock.patch(
+            "sb_cli.client.refresh_access_token",
+            return_value=TokenBundle(access_token="new_tok", refresh_token="rt_2", expires_in=900),
+        ):
+            me = client.fetch_me()
+            self.assertEqual(me.username, "wuxiong")
+            self.assertEqual(cfg.access_token, "new_tok")
+            self.assertEqual(cfg.refresh_token, "rt_2")
+            self.assertEqual(calls, ["Bearer old_tok", "Bearer new_tok"])
+
+    def test_specific_error_mapping(self) -> None:
+        cfg = Config(access_token="tok")
+        client = SBClient(cfg, persist_tokens=False)
+
+        with mock.patch.object(
+            client,
+            "_raw_request",
+            return_value=(403, {}, json.dumps({"error": "posting_notice_required", "error_description": "先读提示"})),
+        ):
+            with self.assertRaises(PostingNoticeRequiredError):
+                client.create_topic(forum="off-topic", title="T", body="B")
+
+        with mock.patch.object(
+            client,
+            "_raw_request",
+            return_value=(403, {}, json.dumps({"error": "client_not_first_party", "error_description": "官方专用"})),
+        ):
+            with self.assertRaises(ScopeError):
+                client.do_checkin()
+
+        with mock.patch.object(
+            client,
+            "_raw_request",
+            return_value=(429, {}, json.dumps({"error": "too_soon", "error_description": "太快了", "retry_after": 5})),
+        ):
+            with self.assertRaises(RateLimitError) as ctx:
+                client.post_reply(1, "hi")
+            self.assertEqual(ctx.exception.retry_after, 5)
+
+
+class TestTUIAndCLIHelpers(unittest.TestCase):
+    def test_theme_and_slash_filter(self) -> None:
+        self.assertEqual(parse_osc11_theme("\x1b]11;rgb:ffff/ffff/ffff\x07"), "light")
+        self.assertEqual(parse_osc11_theme("\x1b]11;rgb:1010/1010/1212\x07"), "dark")
+        self.assertEqual(detect_env_theme({"COLORFGBG": "0;15"}), "light")
+        self.assertEqual(detect_env_theme({"COLORFGBG": "15;0"}), "dark")
+        cmds = filter_slash_commands("/for")
+        self.assertTrue(any(c.cmd == "/forum" for c in cmds))
+
+    def test_tui_slash_commands_offline(self) -> None:
+        app = SBApp(cfg=Config())
+        app.execute_input("/help")
+        self.assertEqual(app.view, "help")
+        app.execute_input("/back")
+        self.assertEqual(app.view, "list")
+        app.execute_input("/op on")
+        self.assertTrue(app.post_only_op)
+        app.execute_input("/exit")
+        self.assertFalse(app.running)
+
+    def test_updater_version_helpers(self) -> None:
+        self.assertEqual(extract_version_from_init('__version__ = "0.2.3"'), "0.2.3")
+        self.assertTrue(is_newer_version("0.2.0", "0.1.9"))
+        self.assertFalse(is_newer_version("0.1.0", "0.1.0"))
+
+    def test_cli_parser_and_dashboard_render(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args(["list", "-f", "ai", "-k", "hot", "-n", "10"])
+        self.assertEqual(args.forum, "ai")
+        self.assertEqual(args.kind, "hot")
+        self.assertEqual(args.limit, 10)
+
+        me = parse_me_profile(
+            {
+                "uid": 88,
+                "username": "bing",
+                "level": 10,
+                "level_name": "老烧饼",
+                "points": 250,
+                "growth": 999,
+                "unread_notifications": 2,
+                "unread_messages": 1,
+                "checkin": {"checked_today": True, "streak": 7},
+                "wallets": {"dami": 100, "maodou": 500},
+            }
+        )
+        out = render_me_dashboard(me)
+        self.assertIn("bing", out)
+        self.assertIn("250", out)
+        self.assertIn("大米 100", out)
+
+        np = parse_notifications(
+            {
+                "unread": 1,
+                "total": 1,
+                "unread_by_kind": {"reply": 1},
+                "notifications": [
+                    {
+                        "id": 10,
+                        "kind": "reply",
+                        "kind_label": "回复",
+                        "content": "回复了你的主题",
+                        "sender": {"uid": 1, "username": "Showfom"},
+                        "read": False,
+                        "created_at": "2026-12-24T05:00:00Z",
+                        "topic": {"id": 30606, "title": "测试", "reply_no": 3},
+                    }
+                ],
+            }
+        )
+        nout = render_notifications(np)
+        self.assertIn("Showfom", nout)
+        self.assertIn("测试", nout)
+
+
+if __name__ == "__main__":
+    unittest.main()

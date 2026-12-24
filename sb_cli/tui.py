@@ -1,0 +1,2154 @@
+"""Full-screen interactive TUI for sb.sb (烧饼论坛)."""
+
+from __future__ import annotations
+
+import codecs
+import os
+import re
+import select
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+import time
+import tty
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from sb_cli import __version__
+from sb_cli.auth import revoke_token
+from sb_cli.client import (
+    AuthRequiredError,
+    LoginStatus,
+    PostingNoticeRequiredError,
+    SBClient,
+    SBError,
+    ScopeError,
+)
+from sb_cli.config import (
+    Config,
+    load_config,
+    save_config,
+    save_list_cache,
+)
+from sb_cli.images import (
+    ImageRenderError,
+    SUPPORTED_PROTOCOLS,
+    clear_kitty_images,
+    detect_image_protocol,
+    encode_image_for_protocol,
+    fetch_image,
+    has_pillow,
+    protocol_display_name,
+)
+from sb_cli.markdown_render import (
+    MarkdownPalette,
+    RenderedLine,
+    render_markdown_lines,
+    visible_width,
+)
+from sb_cli.parsers import (
+    FORUM_LABELS,
+    MARKET_FORUMS,
+    POSTABLE_FORUMS,
+    FloorBox,
+    MessageConversation,
+    MessageThread,
+    NotificationItem,
+    NotificationPage,
+    PointsPage,
+    PostImage,
+    ReplyItem,
+    TopicDetail,
+    TopicSummary,
+    UserProfile,
+    UserReplySummary,
+    extract_topic_id,
+    format_abs_time,
+    format_count,
+    format_relative_time,
+    forum_short,
+    kind_label,
+    normalize_forum,
+    normalize_kind,
+    normalize_sort,
+    sort_label,
+)
+from sb_cli.ui import (
+    char_width,
+    display_width,
+    pad_display,
+    truncate_display,
+)
+from sb_cli.updater import (
+    UpdateError,
+    UpdateInfo,
+    check_for_updates,
+    perform_update,
+)
+
+ESC = "\x1b"
+RESET = "\x1b[0m"
+BOLD = "\x1b[1m"
+DIM = "\x1b[2m"
+REVERSE = "\x1b[7m"
+
+
+@dataclass(frozen=True)
+class ThemePalette:
+    name: str
+    text: str
+    muted: str
+    divider: str
+    accent: str
+    blue: str
+    green: str
+    yellow: str
+    magenta: str
+    red: str
+    sel_bg: str
+    tab_active: str
+    popup_bg: str
+    popup_sel: str
+    sel_uses_reverse: bool = False
+
+    def forum_color(self, slug: str) -> str:
+        mapping = {
+            "general": self.accent,
+            "ai": self.magenta,
+            "hosting": self.blue,
+            "domains": self.accent,
+            "email": self.blue,
+            "promotion": self.yellow,
+            "discounts": self.green,
+            "trade": self.yellow,
+            "cosub": self.yellow,
+            "share": self.green,
+            "tech": self.blue,
+            "hardware": self.magenta,
+            "games": self.magenta,
+            "off-topic": self.muted,
+            "jobs": self.green,
+            "invest": self.yellow,
+            "announcement": self.red,
+        }
+        return mapping.get(slug.lower(), self.accent)
+
+
+LIGHT_THEME = ThemePalette(
+    name="light",
+    text="",
+    muted="\x1b[38;5;241m",
+    divider="\x1b[38;5;249m",
+    accent="\x1b[38;5;24m",
+    blue="\x1b[38;5;25m",
+    green="\x1b[38;5;28m",
+    yellow="\x1b[38;5;130m",
+    magenta="\x1b[38;5;90m",
+    red="\x1b[38;5;160m",
+    sel_bg="\x1b[48;5;254m",
+    tab_active="\x1b[48;5;25m\x1b[97m\x1b[1m",
+    popup_bg="\x1b[48;5;255m",
+    popup_sel="\x1b[48;5;25m\x1b[97m",
+)
+
+DARK_THEME = ThemePalette(
+    name="dark",
+    text="",
+    muted="\x1b[38;5;245m",
+    divider="\x1b[38;5;239m",
+    accent="\x1b[38;5;81m",
+    blue="\x1b[38;5;75m",
+    green="\x1b[38;5;114m",
+    yellow="\x1b[38;5;221m",
+    magenta="\x1b[38;5;176m",
+    red="\x1b[38;5;203m",
+    sel_bg="\x1b[48;5;237m",
+    tab_active="\x1b[48;5;31m\x1b[97m\x1b[1m",
+    popup_bg="\x1b[48;5;235m",
+    popup_sel="\x1b[48;5;24m\x1b[97m",
+)
+
+ADAPTIVE_THEME = ThemePalette(
+    name="adaptive",
+    text="",
+    muted="\x1b[2m",
+    divider="\x1b[2m",
+    accent="\x1b[36m",
+    blue="\x1b[34m",
+    green="\x1b[32m",
+    yellow="\x1b[33m",
+    magenta="\x1b[35m",
+    red="\x1b[31m",
+    sel_bg=REVERSE,
+    tab_active=f"{REVERSE}{BOLD}",
+    popup_bg="",
+    popup_sel=f"{REVERSE}{BOLD}",
+    sel_uses_reverse=True,
+)
+
+
+def parse_osc11_theme(response: str) -> str | None:
+    m = re.search(r"rgb:([0-9a-fA-F]{2,4})/([0-9a-fA-F]{2,4})/([0-9a-fA-F]{2,4})", response)
+    if not m:
+        return None
+    vals = [int(c, 16) / float((1 << (4 * len(c))) - 1) for c in m.groups()]
+    lum = 0.2126 * vals[0] + 0.7152 * vals[1] + 0.0722 * vals[2]
+    return "light" if lum >= 0.5 else "dark"
+
+
+def detect_env_theme(env: dict[str, str] | None = None) -> str | None:
+    environ = env if env is not None else os.environ
+    colorfgbg = environ.get("COLORFGBG", "").strip()
+    if not colorfgbg or ";" not in colorfgbg:
+        return None
+    try:
+        bg_idx = int(colorfgbg.split(";")[-1])
+    except ValueError:
+        return None
+    if bg_idx in (7, 15) or (9 <= bg_idx <= 14):
+        return "light"
+    if 0 <= bg_idx <= 8:
+        return "dark"
+    return None
+
+
+@dataclass(frozen=True)
+class TabItem:
+    key: str       # e.g. "" | "kind:hot" | "forum:ai" | "kind:featured" | "kind:redpacket"
+    label: str
+
+
+TUI_TABS: tuple[TabItem, ...] = (
+    TabItem("", "全部"),
+    TabItem("kind:hot", "热议"),
+    TabItem("forum:general", "综合"),
+    TabItem("forum:ai", "AI"),
+    TabItem("forum:hosting", "主机"),
+    TabItem("forum:domains", "域名"),
+    TabItem("forum:discounts", "优惠"),
+    TabItem("forum:trade", "交易"),
+    TabItem("forum:cosub", "拼车"),
+    TabItem("forum:share", "分享"),
+    TabItem("forum:tech", "技术"),
+    TabItem("forum:hardware", "硬件"),
+    TabItem("forum:games", "游戏"),
+    TabItem("forum:invest", "投资"),
+    TabItem("forum:off-topic", "水区"),
+    TabItem("forum:announcement", "公告"),
+    TabItem("kind:featured", "精华"),
+    TabItem("kind:redpacket", "红包"),
+)
+
+
+@dataclass(frozen=True)
+class SlashCommand:
+    cmd: str
+    usage: str
+    desc: str
+
+
+SLASH_COMMANDS: tuple[SlashCommand, ...] = (
+    SlashCommand("/open", "/open <ID或编号>[#楼层]", "打开指定主题（支持 #楼层 定位）"),
+    SlashCommand("/new", "/new [版块]", "发新主题（支持外部编辑器 $EDITOR）"),
+    SlashCommand("/reply", "/reply [#楼层] <内容>", "发表回复（帖子页也可直接输入回车）"),
+    SlashCommand("/edit", "/edit [#楼层]", "编辑自己的主题或指定楼层回复"),
+    SlashCommand("/vote", "/vote [up|down]", "支持/反对当前主题"),
+    SlashCommand("/light", "/light <#楼层>", "点亮指定楼层回复"),
+    SlashCommand("/bookmark", "/bookmark [off]", "收藏/取消收藏当前主题"),
+    SlashCommand("/floor", "/floor <#楼层>", "展开指定楼层的全部楼中楼"),
+    SlashCommand("/layout", "/layout [tree|flat]", "切换楼中楼 / 简洁版布局"),
+    SlashCommand("/order", "/order [asc|desc]", "切换回复正序 / 倒序"),
+    SlashCommand("/op", "/op [on|off]", "只看楼主开关"),
+    SlashCommand("/forum", "/forum <版块|all>", "切换版块（如 /forum ai、/forum 水区）"),
+    SlashCommand("/kind", "/kind <hot|featured|redpacket|...>", "切换专题流（热议/精华/红包/悬赏等）"),
+    SlashCommand("/sort", "/sort [comment|post]", "切换排序（最新回复 / 最新发布）"),
+    SlashCommand("/search", "/search [关键词]", "全站搜索（未登录时筛选当前页）"),
+    SlashCommand("/user", "/user <UID>", "查看用户主页、主题与回帖"),
+    SlashCommand("/notify", "/notify [read|bell]", "打开通知中心（查看未读 / 全部已读 / 响铃）"),
+    SlashCommand("/dm", "/dm [token|UID]", "打开私信列表或指定对话"),
+    SlashCommand("/points", "/points", "查看我的烧饼明细与钱包余额"),
+    SlashCommand("/bookmarks", "/bookmarks", "查看我收藏的主题"),
+    SlashCommand("/following", "/following", "查看我关注的人的主题"),
+    SlashCommand("/checkin", "/checkin", "每日签到（查看说明或官方端签到）"),
+    SlashCommand("/image", "/image [编号|协议]", "原生协议高清预览图片或切换协议"),
+    SlashCommand("/next", "/next", "下一页"),
+    SlashCommand("/prev", "/prev", "上一页"),
+    SlashCommand("/refresh", "/refresh", "刷新当前页面"),
+    SlashCommand("/login", "/login", "查看 OIDC 登录引导 / 刷新登录态"),
+    SlashCommand("/logout", "/logout", "登出并撤销本地令牌"),
+    SlashCommand("/status", "/status", "刷新当前登录账号信息"),
+    SlashCommand("/theme", "/theme [light|dark|auto]", "切换白底 / 黑底 / 自动主题"),
+    SlashCommand("/update", "/update [now]", "检查版本更新（now 立即更新）"),
+    SlashCommand("/back", "/back", "返回上一级页面"),
+    SlashCommand("/home", "/home", "返回首页全部列表"),
+    SlashCommand("/help", "/help", "显示快捷键与斜杠命令帮助"),
+    SlashCommand("/exit", "/exit", "退出 sb-cli"),
+)
+
+
+def filter_slash_commands(prefix: str) -> list[SlashCommand]:
+    q = (prefix or "").strip().lower()
+    if not q.startswith("/"):
+        return []
+    head = q.split()[0]
+    exact = [c for c in SLASH_COMMANDS if c.cmd == head]
+    starts = [c for c in SLASH_COMMANDS if c.cmd.startswith(head) and c not in exact]
+    contains = [c for c in SLASH_COMMANDS if head[1:] and head[1:] in (c.cmd + " " + c.desc).lower() and c not in exact and c not in starts]
+    return exact + starts + contains
+
+
+@dataclass
+class _ClickRegion:
+    row: int
+    col_start: int
+    col_end: int
+    action: str
+    payload: Any = None
+
+
+class SBApp:
+    """Full-screen interactive TUI application for sb.sb."""
+
+    def __init__(self, *, cfg: Config | None = None, initial_forum: str = "", initial_topic: int | None = None) -> None:
+        self.cfg = cfg or load_config()
+        self.client = SBClient(self.cfg)
+        self.theme: ThemePalette = ADAPTIVE_THEME
+        self._detected_bg: str | None = detect_env_theme()
+        self._apply_theme(self.cfg.effective_theme())
+
+        # Navigation & view state
+        self.view: str = "list"  # "list" | "post" | "user" | "notify" | "dm" | "points" | "floor" | "help"
+        self.view_stack: list[str] = []
+        self.running: bool = True
+        self.status_msg: str = "欢迎使用烧饼论坛 sb-cli（输入 / 查看全部命令）"
+        self.status_level: str = "info"  # "info" | "ok" | "warn" | "err"
+
+        # Account & background polling state
+        self.login_status = LoginStatus(logged_in=False, state="unconfigured", message="访客")
+        self.unread_notifications: int = 0
+        self.unread_messages: int | None = None
+        self.update_info: UpdateInfo | None = None
+        self._bg_lock = threading.Lock()
+        self._needs_redraw = threading.Event()
+        self._stop_event = threading.Event()
+
+        # Topic list state
+        self.tab_idx: int = 0
+        self.forum_filter: str = normalize_forum(initial_forum) if initial_forum else ""
+        self.kind_filter: str = ""
+        self.special_mode: str = ""  # "" | "following" | "bookmarked" | "search"
+        self.search_keyword: str = ""
+        self.sort_by: str = self.cfg.effective_sort_by()
+        self.topics: list[TopicSummary] = []
+        self.list_sel: int = 0
+        self.list_scroll: int = 0
+        self.list_cursor_stack: list[str] = [""]  # cursor for each page (index 0 = page 1)
+        self.list_page_idx: int = 0
+        self.list_next_cursor: str = ""
+        self.list_source: str = "api"
+
+        # Align initial tab index if initial_forum provided
+        if self.forum_filter:
+            for i, t in enumerate(TUI_TABS):
+                if t.key == f"forum:{self.forum_filter}":
+                    self.tab_idx = i
+                    break
+
+        # Topic detail state
+        self.current_topic: TopicDetail | None = None
+        self.post_scroll: int = 0
+        self.post_layout: str = self.cfg.effective_layout()
+        self.post_order: str = ""  # "" | "asc" | "desc"
+        self.post_only_op: bool = False
+        self.post_cursor_stack: list[str] = [""]
+        self.post_page_idx: int = 0
+        self.post_tab_floor_idx: int = -1
+        self._post_lines_cache: list[RenderedLine] = []
+
+        # Floor box overlay state
+        self.current_floor_no: int = 0
+        self.current_floor_box: FloorBox | None = None
+        self.floor_scroll: int = 0
+
+        # User profile state
+        self.current_user: UserProfile | None = None
+        self.user_tab: str = "topics"  # "topics" | "replies"
+        self.user_topics: list[TopicSummary] = []
+        self.user_replies: list[UserReplySummary] = []
+        self.user_scroll: int = 0
+
+        # Notifications & DM state
+        self.notify_tab: str = "all"  # "all" | "reply" | "mention" | "like" | "light" | "points" | "system" | "dm"
+        self.notify_page: NotificationPage | None = None
+        self.notify_sel: int = 0
+        self.notify_scroll: int = 0
+        self.conversations: list[MessageConversation] = []
+        self.current_dm: MessageThread | None = None
+        self.dm_scroll: int = 0
+
+        # Points view state
+        self.points_page: PointsPage | None = None
+        self.points_scroll: int = 0
+
+        # Help scroll
+        self.help_scroll: int = 0
+
+        # Bottom input bar + slash popup
+        self.input_buf: str = ""
+        self.input_cursor: int = 0
+        self.popup_sel: int = 0
+
+        # Terminal & click state
+        self._click_regions: list[_ClickRegion] = []
+        self._orig_termios: Any = None
+        self._initial_topic = initial_topic
+
+    def _apply_theme(self, mode: str) -> None:
+        m = (mode or "auto").lower()
+        if m == "light":
+            self.theme = LIGHT_THEME
+        elif m == "dark":
+            self.theme = DARK_THEME
+        else:
+            if self._detected_bg == "light":
+                self.theme = LIGHT_THEME
+            elif self._detected_bg == "dark":
+                self.theme = DARK_THEME
+            else:
+                self.theme = ADAPTIVE_THEME
+
+    def _md_palette(self) -> MarkdownPalette:
+        t = self.theme
+        return MarkdownPalette(
+            enabled=True,
+            text=t.text,
+            muted=t.muted,
+            divider=t.divider,
+            heading1=f"{BOLD}{t.accent}",
+            heading2=f"{BOLD}{t.accent}",
+            heading3=f"{BOLD}{t.blue}",
+            heading4=f"{BOLD}{t.magenta}",
+            link=t.blue,
+            code_inline=t.yellow,
+            code_block=t.accent,
+            code_border=t.divider,
+            quote_bar=t.accent,
+            quote_text=t.muted,
+            list_bullet=t.accent,
+            table_border=t.divider,
+            table_header=f"{BOLD}{t.accent}",
+            mention=t.green,
+            sticker=t.yellow,
+            image_badge=f"{BOLD}{t.magenta}",
+            image_hint=t.accent,
+        )
+
+    def set_status(self, msg: str, level: str = "info") -> None:
+        self.status_msg = msg
+        self.status_level = level
+
+    def _push_view(self, new_view: str) -> None:
+        if self.view != new_view:
+            self.view_stack.append(self.view)
+            self.view = new_view
+
+    def _go_back(self) -> None:
+        if self.view_stack:
+            self.view = self.view_stack.pop()
+        else:
+            self.view = "list"
+
+    # ── Data Loaders ─────────────────────────────────────────────
+
+    def refresh_login_status(self, *, quiet: bool = False) -> None:
+        st = self.client.check_login_status()
+        with self._bg_lock:
+            self.login_status = st
+            if st.logged_in and st.me:
+                self.unread_notifications = st.me.unread_notifications
+                self.unread_messages = st.me.unread_messages
+        if not quiet:
+            if st.logged_in and st.me:
+                pts = f"🫓 {st.me.points}" if st.me.points is not None else ""
+                self.set_status(f"已登录: {st.me.username} (UID {st.me.uid}) {pts}", "ok")
+            else:
+                self.set_status(st.message or "访客模式", "warn")
+
+    def load_topic_list(self, *, reset_pages: bool = True) -> None:
+        if reset_pages:
+            self.list_cursor_stack = [""]
+            self.list_page_idx = 0
+        cur = self.list_cursor_stack[self.list_page_idx]
+        try:
+            if self.special_mode == "search" and self.search_keyword:
+                try:
+                    page, _, _ = self.client.search(self.search_keyword, forum=self.forum_filter, cursor=cur)
+                    if page:
+                        self.topics = page.topics
+                        self.list_next_cursor = page.next_cursor
+                        self.list_source = "search"
+                        self.set_status(f"搜索「{self.search_keyword}」：本页 {len(self.topics)} 条", "ok")
+                    else:
+                        self.topics = []
+                        self.list_next_cursor = ""
+                except AuthRequiredError:
+                    # Fallback to local filtering of public topics
+                    page = self.client.fetch_topics(forum=self.forum_filter, sort=self.sort_by, cursor=cur)
+                    kw = self.search_keyword.lower()
+                    self.topics = [t for t in page.topics if kw in t.title.lower() or kw in t.author.username.lower()]
+                    self.list_next_cursor = page.next_cursor
+                    self.list_source = "local-filter"
+                    self.set_status(f"未登录，已筛选本页包含「{self.search_keyword}」的 {len(self.topics)} 条（登录可全站搜索）", "warn")
+            elif self.special_mode == "following":
+                page = self.client.fetch_topics(following=True, cursor=cur)
+                self.topics = page.topics
+                self.list_next_cursor = page.next_cursor
+                self.list_source = "following"
+                self.set_status(f"已加载关注动态（第 {self.list_page_idx + 1} 页，{len(self.topics)} 条）", "ok")
+            elif self.special_mode == "bookmarked":
+                page = self.client.fetch_topics(bookmarked=True, cursor=cur)
+                self.topics = page.topics
+                self.list_next_cursor = page.next_cursor
+                self.list_source = "bookmarked"
+                self.set_status(f"已加载我的收藏（第 {self.list_page_idx + 1} 页，{len(self.topics)} 条）", "ok")
+            else:
+                page = self.client.fetch_topics(
+                    forum=self.forum_filter,
+                    sort=self.sort_by,
+                    kind=self.kind_filter,
+                    cursor=cur,
+                )
+                self.topics = page.topics
+                self.list_next_cursor = page.next_cursor
+                self.list_source = "api"
+                label = kind_label(self.kind_filter) if self.kind_filter else (forum_short(self.forum_filter) if self.forum_filter else "全部")
+                self.set_status(f"{label} · {sort_label(self.sort_by)} · 第 {self.list_page_idx + 1} 页（{len(self.topics)} 帖）", "info")
+        except SBError as exc:
+            # Fallback to RSS when public API fails on home/forum
+            if not self.special_mode and not self.kind_filter and not cur:
+                try:
+                    self.topics = self.client.fetch_rss(forum=self.forum_filter)
+                    self.list_next_cursor = ""
+                    self.list_source = "rss"
+                    self.set_status(f"API 暂不可用，已回退 RSS（{len(self.topics)} 帖）", "warn")
+                except SBError:
+                    self.set_status(f"加载列表失败: {exc}", "err")
+                    return
+            else:
+                self.set_status(f"加载失败: {exc}", "err")
+                return
+
+        self.list_sel = 0
+        self.list_scroll = 0
+        try:
+            save_list_cache([t.to_dict() for t in self.topics])
+        except OSError:
+            pass
+
+    def open_topic(
+        self,
+        topic_id: int,
+        *,
+        reply_no: int | None = None,
+        reply_id: int | None = None,
+        reset_pages: bool = True,
+    ) -> None:
+        if reset_pages:
+            self.post_cursor_stack = [""]
+            self.post_page_idx = 0
+        cur = "" if (reply_no is not None or reply_id is not None) else self.post_cursor_stack[self.post_page_idx]
+        try:
+            detail = self.client.fetch_topic(
+                topic_id,
+                layout=self.post_layout,
+                order=self.post_order,
+                reply=reply_no,
+                reply_id=reply_id,
+                cursor=cur,
+            )
+        except SBError as exc:
+            self.set_status(f"打开主题 #{topic_id} 失败: {exc}", "err")
+            return
+        self.current_topic = detail
+        self.post_scroll = 0
+        self.post_tab_floor_idx = -1
+        self._push_view("post")
+        fl_hint = f" · 定位 #{reply_no}" if reply_no else ""
+        self.set_status(f"#{detail.topic_id} · {detail.layout} · 回复 {detail.reply_count}{fl_hint}", "info")
+
+    def open_floor_box(self, floor_no: int) -> None:
+        if not self.current_topic:
+            self.set_status("请先打开一个帖子。", "warn")
+            return
+        try:
+            box = self.client.fetch_floor_box(self.current_topic.topic_id, floor_no)
+        except SBError as exc:
+            self.set_status(f"加载 #{floor_no} 楼中楼失败: {exc}", "err")
+            return
+        self.current_floor_no = floor_no
+        self.current_floor_box = box
+        self.floor_scroll = 0
+        self._push_view("floor")
+        self.set_status(f"主题 #{self.current_topic.topic_id} 第 #{floor_no} 楼（{box.total} 条楼中楼）", "ok")
+
+    def open_user(self, uid: int) -> None:
+        try:
+            prof = self.client.fetch_user(uid)
+        except SBError as exc:
+            self.set_status(f"加载用户 UID {uid} 失败: {exc}", "err")
+            return
+        self.current_user = prof
+        self.user_tab = "topics"
+        self.user_scroll = 0
+        self.user_topics = []
+        self.user_replies = []
+        if not prof.locked:
+            try:
+                self.user_topics = self.client.fetch_topics(author=uid, limit=25).topics
+            except SBError:
+                pass
+            try:
+                self.user_replies, _, _ = self.client.fetch_user_replies(uid, limit=25)
+            except SBError:
+                pass
+        self._push_view("user")
+        self.set_status(f"用户主页: {prof.username} (UID {prof.uid})", "ok")
+
+    def open_notifications(self, tab: str | None = None) -> None:
+        if tab:
+            self.notify_tab = tab
+        try:
+            if self.notify_tab == "dm":
+                self.conversations = self.client.fetch_conversations()
+                self.notify_sel = 0
+                self.notify_scroll = 0
+                self._push_view("notify")
+                self.set_status(f"私信会话（共 {len(self.conversations)} 个）", "ok")
+            else:
+                kinds = None if self.notify_tab == "all" else [self.notify_tab]
+                page = self.client.fetch_notifications(kinds=kinds)
+                self.notify_page = page
+                self.unread_notifications = page.unread
+                self.notify_sel = 0
+                self.notify_scroll = 0
+                self._push_view("notify")
+                self.set_status(f"通知中心：未读 {page.unread} 条 / 共 {page.total} 条", "ok")
+        except SBError as exc:
+            self.set_status(f"加载通知/私信失败: {exc}", "err")
+
+    def open_dm(self, token_or_uid: str) -> None:
+        tok = token_or_uid.strip()
+        if tok.isdigit():
+            try:
+                prof = self.client.fetch_user(int(tok))
+                if not prof.message_token:
+                    self.set_status("无法获取该用户的私信地址（需要 api:messages 权限或对方已拉黑）。", "warn")
+                    return
+                tok = prof.message_token
+            except SBError as exc:
+                self.set_status(f"查找用户失败: {exc}", "err")
+                return
+        try:
+            thread = self.client.fetch_message_thread(tok)
+        except SBError as exc:
+            self.set_status(f"打开私信会话失败: {exc}", "err")
+            return
+        self.current_dm = thread
+        self.dm_scroll = 0
+        self._push_view("dm")
+        who = thread.other.username if thread.other else "已注销用户"
+        self.set_status(f"私信对话：{who}（直接输入回车即可发送）", "ok")
+
+    def open_points(self) -> None:
+        try:
+            page = self.client.fetch_my_points()
+        except SBError as exc:
+            self.set_status(f"获取烧饼明细失败: {exc}", "err")
+            return
+        self.points_page = page
+        self.points_scroll = 0
+        self._push_view("points")
+        self.set_status(f"烧饼 🫓 {page.points} | 成长值 🚀 {page.growth}", "ok")
+
+    # ── Background Workers ───────────────────────────────────────
+
+    def _start_background_threads(self) -> None:
+        def _startup_worker() -> None:
+            self.refresh_login_status(quiet=True)
+            self._needs_redraw.set()
+            try:
+                uinfo = check_for_updates(cfg=self.cfg, use_cache=True, timeout=6)
+                with self._bg_lock:
+                    self.update_info = uinfo
+                if uinfo.has_update:
+                    self._needs_redraw.set()
+            except Exception:
+                pass
+
+        threading.Thread(target=_startup_worker, daemon=True).start()
+
+        interval = self.cfg.effective_notify_interval()
+        if interval > 0:
+            def _poll_worker() -> None:
+                while not self._stop_event.wait(interval):
+                    if not self.cfg.has_auth():
+                        continue
+                    try:
+                        me = self.client.fetch_me()
+                        ring = False
+                        with self._bg_lock:
+                            prev_n = self.unread_notifications
+                            prev_m = self.unread_messages or 0
+                            self.login_status = LoginStatus(logged_in=True, state="logged_in", me=me, message="已登录")
+                            self.unread_notifications = me.unread_notifications
+                            self.unread_messages = me.unread_messages
+                            if me.unread_notifications > prev_n or (me.unread_messages or 0) > prev_m:
+                                ring = True
+                        if ring and self.cfg.effective_notify_bell():
+                            try:
+                                sys.stdout.write("\a")
+                                sys.stdout.flush()
+                            except OSError:
+                                pass
+                        self._needs_redraw.set()
+                    except Exception:
+                        pass
+
+            threading.Thread(target=_poll_worker, daemon=True).start()
+
+    # ── External Editor Helper ───────────────────────────────────
+
+    def _open_external_editor(self, initial_text: str, suffix: str = ".md") -> str | None:
+        editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or shutil.which("nano") or shutil.which("vi") or "vi"
+        with tempfile.NamedTemporaryFile("w", suffix=suffix, encoding="utf-8", delete=False) as tf:
+            tf.write(initial_text)
+            tmp_path = Path(tf.name)
+        try:
+            self._leave_raw_mode()
+            subprocess.run([*shlex.split(editor), str(tmp_path)], check=False)
+            content = tmp_path.read_text(encoding="utf-8")
+            return content
+        except Exception as exc:
+            self.set_status(f"调用外部编辑器失败: {exc}", "err")
+            return None
+        finally:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._enter_raw_mode()
+
+    def _handle_new_topic_flow(self, forum_arg: str = "") -> None:
+        f_slug = normalize_forum(forum_arg) if forum_arg else (self.forum_filter or "off-topic")
+        if f_slug in MARKET_FORUMS:
+            self.set_status("交易/拼车版块需填写结构化信息卡，请前往网页端发布。", "warn")
+            return
+        template = (
+            f"# 版块: {f_slug}\n"
+            f"# 标题（将下面一行改为你的帖子标题）:\n"
+            f"TITLE: \n"
+            f"# 正文（在下方分割线后编写 Markdown 正文，保存退出后自动发布；清空标题可取消）:\n"
+            f"---\n\n"
+        )
+        edited = self._open_external_editor(template)
+        if edited is None:
+            return
+        title = ""
+        body_lines: list[str] = []
+        in_body = False
+        for ln in edited.splitlines():
+            if not in_body:
+                if ln.strip() == "---":
+                    in_body = True
+                    continue
+                if ln.startswith("TITLE:"):
+                    title = ln.split(":", 1)[1].strip()
+                elif ln.startswith("FORUM:"):
+                    f_slug = normalize_forum(ln.split(":", 1)[1].strip()) or f_slug
+            else:
+                body_lines.append(ln)
+        body = "\n".join(body_lines).strip()
+        if not title or not body:
+            self.set_status("已取消发帖（标题或正文为空）。", "warn")
+            return
+        try:
+            res = self.client.create_topic(forum=f_slug, title=title, body=body)
+            self.set_status(res.message, "ok")
+            tid = res.data.get("id")
+            if tid and not res.data.get("held"):
+                self.open_topic(int(tid))
+        except PostingNoticeRequiredError as exc:
+            self.set_status(f"{exc} 请在终端运行 `sb new` 或网页端完成首次发帖 30 秒阅读确认。", "warn")
+        except SBError as exc:
+            self.set_status(f"发帖失败: {exc}", "err")
+
+    def _handle_edit_flow(self, floor_arg: str = "") -> None:
+        if not self.current_topic:
+            self.set_status("请先打开一个帖子再使用 /edit。", "warn")
+            return
+        if not floor_arg or floor_arg.lstrip("#") == "0":
+            if not self.current_topic.can_edit:
+                self.set_status("当前账号无权编辑此主题。", "warn")
+                return
+            template = f"TITLE: {self.current_topic.title}\n---\n{self.current_topic.raw_body or self.current_topic.body_md}\n"
+            edited = self._open_external_editor(template)
+            if edited is None:
+                return
+            parts = edited.split("\n---\n", 1)
+            if len(parts) != 2:
+                self.set_status("已取消编辑（缺少 --- 分割线）。", "warn")
+                return
+            new_title = parts[0].replace("TITLE:", "", 1).strip()
+            new_body = parts[1].strip()
+            if not new_title or not new_body:
+                self.set_status("已取消编辑（标题或正文为空）。", "warn")
+                return
+            try:
+                res = self.client.edit_topic(self.current_topic.topic_id, title=new_title, body=new_body)
+                self.set_status(res.message, "ok")
+                self.open_topic(self.current_topic.topic_id, reset_pages=False)
+            except SBError as exc:
+                self.set_status(f"编辑主题失败: {exc}", "err")
+            return
+
+        # Edit reply by floor number
+        num_s = floor_arg.lstrip("#")
+        if not num_s.isdigit():
+            self.set_status("用法: /edit 或 /edit #楼层", "warn")
+            return
+        target_no = int(num_s)
+        found = self._find_reply_by_no(target_no)
+        if not found:
+            self.set_status(f"当前页未找到 #{target_no} 楼。", "warn")
+            return
+        if not found.can_edit:
+            self.set_status(f"无权编辑 #{target_no} 楼回复。", "warn")
+            return
+        edited = self._open_external_editor((found.raw_body or found.body_md) + "\n")
+        if edited is None or not edited.strip():
+            self.set_status("已取消编辑。", "warn")
+            return
+        try:
+            res = self.client.edit_reply(found.id, edited.strip())
+            self.set_status(res.message, "ok")
+            self.open_topic(self.current_topic.topic_id, reset_pages=False)
+        except SBError as exc:
+            self.set_status(f"编辑回复失败: {exc}", "err")
+
+    def _find_reply_by_no(self, floor_no: int) -> ReplyItem | None:
+        if not self.current_topic:
+            return None
+        for r in self.current_topic.replies:
+            if r.no == floor_no:
+                return r
+            if r.box:
+                for sr in r.box.replies:
+                    if sr.no == floor_no:
+                        return sr
+        return None
+
+    def _preview_image(self, arg: str) -> None:
+        if arg.lower() in SUPPORTED_PROTOCOLS:
+            self.cfg.image_protocol = arg.lower()
+            save_config(self.cfg)
+            self.set_status(f"图片协议已切换为: {self.cfg.image_protocol}", "ok")
+            return
+        if not self.current_topic or not self.current_topic.images:
+            self.set_status("当前帖子没有可预览的正文图片。", "warn")
+            return
+        idx = int(arg) if arg.isdigit() else 1
+        img = next((im for im in self.current_topic.images if im.index == idx), self.current_topic.images[0])
+        proto = detect_image_protocol(self.cfg.effective_image_protocol())
+        if proto == "none":
+            self.set_status(f"当前终端未检测到 Kitty/iTerm2/Sixel 协议，图片链接: {img.url}", "warn")
+            return
+        try:
+            fetched = fetch_image(img.url, config=self.cfg)
+            encoded = encode_image_for_protocol(fetched, protocol=proto)
+            self._leave_raw_mode()
+            sys.stdout.write("\x1b[2J\x1b[H")
+            sys.stdout.write(f"图片 [{img.index}] {img.label()} ({protocol_display_name(proto)}, {fetched.fmt})\n")
+            sys.stdout.write(f"{img.url}\n\n")
+            sys.stdout.write(encoded + "\n\n按任意键返回...")
+            sys.stdout.flush()
+            self._read_single_keypress_blocking()
+            if proto == "kitty":
+                clear_kitty_images()
+        except ImageRenderError as exc:
+            self.set_status(f"图片预览失败: {exc}", "err")
+        finally:
+            self._enter_raw_mode()
+
+    def _read_single_keypress_blocking(self) -> None:
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        try:
+            tty.setraw(fd)
+            os.read(fd, 32)
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+    # ── Command Dispatcher ───────────────────────────────────────
+
+    def execute_input(self, raw_text: str) -> None:
+        text = raw_text.strip()
+        if not text:
+            if self.view == "list" and self.topics and 0 <= self.list_sel < len(self.topics):
+                self.open_topic(self.topics[self.list_sel].topic_id)
+            elif self.view == "notify":
+                self._activate_selected_notify()
+            return
+
+        if text.startswith("/"):
+            self._execute_slash(text)
+            return
+
+        # Context-sensitive plain text Enter
+        if self.view == "post" and self.current_topic:
+            self._submit_reply(text)
+            return
+        if self.view == "dm" and self.current_dm:
+            self._submit_dm(text)
+            return
+        if self.view == "list":
+            if text.lower() in ("exit", "quit", "q"):
+                self.running = False
+                return
+            self.special_mode = "search"
+            self.search_keyword = text
+            self.load_topic_list(reset_pages=True)
+            return
+
+    def _submit_reply(self, body: str) -> None:
+        if not self.current_topic:
+            return
+        try:
+            res = self.client.post_reply(self.current_topic.topic_id, body)
+            self.set_status(res.message, "ok")
+            self.open_topic(self.current_topic.topic_id, reset_pages=False)
+        except PostingNoticeRequiredError as exc:
+            self.set_status(f"{exc} 请先运行 `sb reply` 或在网页端完成 30 秒首次发帖确认。", "warn")
+        except SBError as exc:
+            self.set_status(f"回复失败: {exc}", "err")
+
+    def _submit_dm(self, content: str) -> None:
+        if not self.current_dm:
+            return
+        try:
+            _, msg = self.client.send_message(self.current_dm.token, content)
+            self.set_status(msg, "ok")
+            self.current_dm = self.client.fetch_message_thread(self.current_dm.token)
+            self.dm_scroll = 999999
+        except SBError as exc:
+            self.set_status(f"发送私信失败: {exc}", "err")
+
+    def _activate_selected_notify(self) -> None:
+        if self.notify_tab == "dm":
+            if 0 <= self.notify_sel < len(self.conversations):
+                self.open_dm(self.conversations[self.notify_sel].token)
+            return
+        if self.notify_page and 0 <= self.notify_sel < len(self.notify_page.notifications):
+            item = self.notify_page.notifications[self.notify_sel]
+            if item.topic_id:
+                self.open_topic(item.topic_id, reply_id=item.reply_id, reply_no=item.reply_no)
+            elif item.sender and item.sender.uid:
+                self.open_user(item.sender.uid)
+
+    def _execute_slash(self, raw: str) -> None:
+        parts = raw.split(None, 1)
+        cmd = parts[0].lower()
+        arg = parts[1].strip() if len(parts) > 1 else ""
+
+        if cmd in ("/exit", "/quit", "/q"):
+            self.running = False
+            return
+        if cmd == "/help":
+            self.help_scroll = 0
+            self._push_view("help")
+            return
+        if cmd == "/back":
+            self._go_back()
+            return
+        if cmd == "/home":
+            self.view_stack.clear()
+            self.view = "list"
+            self.tab_idx = 0
+            self.forum_filter = ""
+            self.kind_filter = ""
+            self.special_mode = ""
+            self.search_keyword = ""
+            self.load_topic_list(reset_pages=True)
+            return
+        if cmd == "/refresh":
+            if self.view == "list":
+                self.load_topic_list(reset_pages=False)
+            elif self.view == "post" and self.current_topic:
+                self.open_topic(self.current_topic.topic_id, reset_pages=False)
+            elif self.view == "notify":
+                self.open_notifications()
+            elif self.view == "dm" and self.current_dm:
+                self.open_dm(self.current_dm.token)
+            elif self.view == "points":
+                self.open_points()
+            return
+        if cmd == "/status":
+            self.refresh_login_status(quiet=False)
+            return
+        if cmd == "/login":
+            self.set_status(
+                "请在终端执行 `sb login` 完成官方 OIDC PKCE 授权登录（支持自动回调或 --manual）。",
+                "info",
+            )
+            return
+        if cmd == "/logout":
+            if self.cfg.refresh_token:
+                revoke_token(cfg=self.cfg, token=self.cfg.refresh_token)
+            self.cfg.access_token = ""
+            self.cfg.refresh_token = ""
+            self.cfg.token_expires_at = 0.0
+            save_config(self.cfg)
+            self.login_status = LoginStatus(logged_in=False, state="unconfigured", message="已登出")
+            self.unread_notifications = 0
+            self.unread_messages = None
+            self.set_status("已登出并清除本地令牌。", "ok")
+            return
+        if cmd == "/open":
+            if not arg:
+                self.set_status("用法: /open <帖子ID或列表编号>[#楼层]", "warn")
+                return
+            if arg.isdigit() and 1 <= int(arg) <= len(self.topics) and int(arg) < 1000:
+                self.open_topic(self.topics[int(arg) - 1].topic_id)
+                return
+            tid, rno = extract_topic_id(arg)
+            if tid:
+                self.open_topic(tid, reply_no=rno)
+            else:
+                self.set_status(f"无法识别帖子目标: {arg}", "warn")
+            return
+        if cmd in ("/forum", "/cat"):
+            if not arg or arg.lower() in ("all", "全部"):
+                self.forum_filter = ""
+                self.kind_filter = ""
+                self.special_mode = ""
+                self.tab_idx = 0
+            else:
+                slug = normalize_forum(arg)
+                self.forum_filter = slug
+                self.kind_filter = ""
+                self.special_mode = ""
+                for i, t in enumerate(TUI_TABS):
+                    if t.key == f"forum:{slug}":
+                        self.tab_idx = i
+                        break
+            self.view = "list"
+            self.load_topic_list(reset_pages=True)
+            return
+        if cmd == "/kind":
+            if not arg or arg.lower() in ("all", "none", "clear"):
+                self.kind_filter = ""
+                self.tab_idx = 0
+            else:
+                k = normalize_kind(arg)
+                if k is None:
+                    self.set_status("可选专题: hot / featured / pinned / redpacket / bounty / poll / prize", "warn")
+                    return
+                self.kind_filter = k
+                self.forum_filter = ""
+                self.special_mode = ""
+                for i, t in enumerate(TUI_TABS):
+                    if t.key == f"kind:{k}":
+                        self.tab_idx = i
+                        break
+            self.view = "list"
+            self.load_topic_list(reset_pages=True)
+            return
+        if cmd == "/sort":
+            if not arg:
+                self.sort_by = "post" if self.sort_by == "comment" else "comment"
+            else:
+                s = normalize_sort(arg)
+                if not s:
+                    self.set_status("排序仅支持 comment(最新回复) 或 post(最新发布)", "warn")
+                    return
+                self.sort_by = s
+            self.cfg.sort_by = self.sort_by
+            save_config(self.cfg)
+            self.view = "list"
+            self.load_topic_list(reset_pages=True)
+            return
+        if cmd == "/search":
+            if not arg:
+                self.special_mode = ""
+                self.search_keyword = ""
+            else:
+                self.special_mode = "search"
+                self.search_keyword = arg
+            self.view = "list"
+            self.load_topic_list(reset_pages=True)
+            return
+        if cmd == "/following":
+            self.special_mode = "following"
+            self.view = "list"
+            self.load_topic_list(reset_pages=True)
+            return
+        if cmd == "/bookmarks":
+            self.special_mode = "bookmarked"
+            self.view = "list"
+            self.load_topic_list(reset_pages=True)
+            return
+        if cmd == "/new":
+            self._handle_new_topic_flow(arg)
+            return
+        if cmd == "/edit":
+            self._handle_edit_flow(arg)
+            return
+        if cmd == "/reply":
+            if not self.current_topic:
+                self.set_status("请先打开一个帖子再回复。", "warn")
+                return
+            if not arg:
+                self.set_status("用法: /reply [#楼层] <回复内容>", "warn")
+                return
+            m = re.match(r"^#(\d+)\s+(.+)$", arg, re.S)
+            if m:
+                fl_no = int(m.group(1))
+                body_txt = m.group(2).strip()
+                target = self._find_reply_by_no(fl_no)
+                uname = target.author.username if target else "火星人"
+                self._submit_reply(f"@{uname} #{fl_no} {body_txt}")
+            else:
+                self._submit_reply(arg)
+            return
+        if cmd == "/vote":
+            if not self.current_topic:
+                self.set_status("请先打开一个帖子。", "warn")
+                return
+            act = arg.lower() if arg else "up"
+            try:
+                res = self.client.vote_topic(self.current_topic.topic_id, act)
+                self.set_status(res.message, "ok")
+                self.open_topic(self.current_topic.topic_id, reset_pages=False)
+            except SBError as exc:
+                self.set_status(f"投票失败: {exc}", "err")
+            return
+        if cmd == "/light":
+            if not self.current_topic:
+                self.set_status("请先打开一个帖子。", "warn")
+                return
+            parts_l = arg.split()
+            if not parts_l or not parts_l[0].lstrip("#").isdigit():
+                self.set_status("用法: /light <#楼层> [unlight]", "warn")
+                return
+            fl_no = int(parts_l[0].lstrip("#"))
+            act = parts_l[1].lower() if len(parts_l) > 1 else "light"
+            target = self._find_reply_by_no(fl_no)
+            if not target:
+                self.set_status(f"当前页未找到 #{fl_no} 楼。", "warn")
+                return
+            try:
+                res = self.client.light_reply(target.id, act)
+                self.set_status(res.message, "ok")
+                self.open_topic(self.current_topic.topic_id, reset_pages=False)
+            except SBError as exc:
+                self.set_status(f"点亮失败: {exc}", "err")
+            return
+        if cmd == "/bookmark":
+            if not self.current_topic:
+                self.set_status("请先打开一个帖子。", "warn")
+                return
+            on = False if arg.lower() in ("off", "0", "false", "cancel") else (not self.current_topic.bookmarked if not arg else True)
+            try:
+                res = self.client.bookmark_topic(self.current_topic.topic_id, on=on)
+                self.current_topic.bookmarked = bool(res.data.get("bookmarked", on))
+                self.set_status(res.message, "ok")
+            except SBError as exc:
+                self.set_status(f"收藏失败: {exc}", "err")
+            return
+        if cmd in ("/floor", "/f"):
+            if not self.current_topic:
+                self.set_status("请先打开一个帖子。", "warn")
+                return
+            num = arg.lstrip("#")
+            if not num.isdigit():
+                self.set_status("用法: /floor <#楼层>", "warn")
+                return
+            self.open_floor_box(int(num))
+            return
+        if cmd == "/layout":
+            new_l = arg.lower() if arg in ("tree", "flat") else ("flat" if self.post_layout == "tree" else "tree")
+            self.post_layout = new_l
+            self.cfg.layout = new_l
+            save_config(self.cfg)
+            self.set_status(f"帖子布局已切换为: {new_l}", "ok")
+            if self.view == "post" and self.current_topic:
+                self.open_topic(self.current_topic.topic_id, reset_pages=True)
+            return
+        if cmd == "/order":
+            new_o = arg.lower() if arg in ("asc", "desc") else ("desc" if self.post_order != "desc" else "asc")
+            self.post_order = new_o
+            self.set_status(f"回复顺序已切换为: {'倒序' if new_o == 'desc' else '正序'}", "ok")
+            if self.view == "post" and self.current_topic:
+                self.open_topic(self.current_topic.topic_id, reset_pages=True)
+            return
+        if cmd == "/op":
+            if arg.lower() in ("on", "1", "true"):
+                self.post_only_op = True
+            elif arg.lower() in ("off", "0", "false"):
+                self.post_only_op = False
+            else:
+                self.post_only_op = not self.post_only_op
+            self.post_scroll = 0
+            self.set_status(f"只看楼主: {'开启' if self.post_only_op else '关闭'}", "ok")
+            return
+        if cmd == "/user":
+            if not arg:
+                if self.login_status.logged_in and self.login_status.me:
+                    self.open_user(self.login_status.me.uid)
+                else:
+                    self.set_status("用法: /user <UID>", "warn")
+                return
+            if not arg.isdigit():
+                self.set_status("sb.sb 用户接口按 UID 查询，请输入数字 UID（如 /user 1）。", "warn")
+                return
+            self.open_user(int(arg))
+            return
+        if cmd == "/notify":
+            if arg.lower() == "read":
+                try:
+                    res = self.client.mark_notifications_read()
+                    self.unread_notifications = 0
+                    self.set_status(res.message, "ok")
+                    if self.view == "notify":
+                        self.open_notifications()
+                except SBError as exc:
+                    self.set_status(f"标记已读失败: {exc}", "err")
+                return
+            if arg.lower() == "bell":
+                self.cfg.notify_bell = not self.cfg.notify_bell
+                save_config(self.cfg)
+                self.set_status(f"新通知终端响铃: {'开启' if self.cfg.notify_bell else '关闭'}", "ok")
+                return
+            tab = arg.lower() if arg.lower() in ("all", "reply", "mention", "like", "light", "points", "system", "dm") else "all"
+            self.open_notifications(tab)
+            return
+        if cmd == "/dm":
+            if not arg:
+                self.open_notifications("dm")
+            else:
+                self.open_dm(arg)
+            return
+        if cmd == "/points":
+            self.open_points()
+            return
+        if cmd == "/checkin":
+            try:
+                st = self.client.do_checkin(message=arg)
+                if st.result and st.result.get("fresh"):
+                    self.set_status(f"签到成功！获得 🫓 +{st.result.get('total', 0)} 烧饼（连签 {st.streak} 天）", "ok")
+                else:
+                    self.set_status(f"今日已签到（连签 {st.streak} 天）", "ok")
+            except ScopeError:
+                self.set_status(
+                    f"烧饼论坛签到接口仅开放给网页端与官方 App，请打开 {self.cfg.effective_base_url()}/checkin/ 完成签到。",
+                    "warn",
+                )
+            except SBError as exc:
+                self.set_status(f"签到失败: {exc}", "err")
+            return
+        if cmd == "/image":
+            self._preview_image(arg)
+            return
+        if cmd == "/next":
+            self._page_next()
+            return
+        if cmd == "/prev":
+            self._page_prev()
+            return
+        if cmd == "/theme":
+            m = arg.lower() if arg.lower() in ("light", "dark", "auto") else ("light" if self.theme.name == "dark" else "dark")
+            self.cfg.theme = m
+            save_config(self.cfg)
+            self._apply_theme(m)
+            self.set_status(f"主题已切换为: {m}", "ok")
+            return
+        if cmd == "/update":
+            if arg.lower() in ("now", "apply", "yes"):
+                try:
+                    changed, msg, info = perform_update(cfg=self.cfg)
+                    self.update_info = info
+                    self.set_status(msg + ("（重启 sb 生效）" if changed else ""), "ok")
+                except UpdateError as exc:
+                    self.set_status(f"更新失败: {exc}", "err")
+            else:
+                try:
+                    info = check_for_updates(cfg=self.cfg, use_cache=False)
+                    self.update_info = info
+                    hint = "（输入 /update now 立即更新）" if info.has_update else ""
+                    self.set_status(f"{info.message}{hint}", "ok" if not info.has_update else "warn")
+                except UpdateError as exc:
+                    self.set_status(f"检查更新失败: {exc}", "err")
+            return
+
+        self.set_status(f"未知命令: {cmd}（输入 /help 查看全部命令）", "warn")
+
+    def _page_next(self) -> None:
+        if self.view == "list":
+            if not self.list_next_cursor:
+                self.set_status("已经是最后一页。", "info")
+                return
+            if self.list_page_idx + 1 >= len(self.list_cursor_stack):
+                self.list_cursor_stack.append(self.list_next_cursor)
+            self.list_page_idx += 1
+            self.load_topic_list(reset_pages=False)
+        elif self.view == "post" and self.current_topic:
+            if not self.current_topic.next_cursor:
+                self.set_status("已经是回复最后一页。", "info")
+                return
+            if self.post_page_idx + 1 >= len(self.post_cursor_stack):
+                self.post_cursor_stack.append(self.current_topic.next_cursor)
+            self.post_page_idx += 1
+            self.open_topic(self.current_topic.topic_id, reset_pages=False)
+
+    def _page_prev(self) -> None:
+        if self.view == "list":
+            if self.list_page_idx <= 0:
+                self.set_status("已经是第 1 页。", "info")
+                return
+            self.list_page_idx -= 1
+            self.load_topic_list(reset_pages=False)
+        elif self.view == "post" and self.current_topic:
+            if self.post_page_idx <= 0:
+                self.set_status("已经是回复第 1 页。", "info")
+                return
+            self.post_page_idx -= 1
+            self.open_topic(self.current_topic.topic_id, reset_pages=False)
+
+    def _select_tab(self, idx: int) -> None:
+        self.tab_idx = idx % len(TUI_TABS)
+        tab = TUI_TABS[self.tab_idx]
+        self.special_mode = ""
+        self.search_keyword = ""
+        if tab.key.startswith("forum:"):
+            self.forum_filter = tab.key.split(":", 1)[1]
+            self.kind_filter = ""
+        elif tab.key.startswith("kind:"):
+            self.kind_filter = tab.key.split(":", 1)[1]
+            self.forum_filter = ""
+        else:
+            self.forum_filter = ""
+            self.kind_filter = ""
+        self.load_topic_list(reset_pages=True)
+
+    # ── Rendering ────────────────────────────────────────────────
+
+    def _build_post_rendered_lines(self, width: int) -> list[RenderedLine]:
+        d = self.current_topic
+        if not d:
+            return []
+        t = self.theme
+        pal = self._md_palette()
+        out: list[RenderedLine] = []
+
+        f_lbl = forum_short(d.forum_slug, d.forum_name)
+        badges: list[str] = []
+        if d.pinned:
+            badges.append(f"{t.red}[顶]{RESET}")
+        if d.featured:
+            badges.append(f"{t.yellow}[精]{RESET}")
+        if d.kind:
+            badges.append(f"{t.magenta}[{kind_label(d.kind)}]{RESET}")
+        if d.closed:
+            badges.append(f"{t.muted}[锁]{RESET}")
+        b_str = (" ".join(badges) + " ") if badges else ""
+        out.append(RenderedLine(f"{t.forum_color(d.forum_slug)}{BOLD}[{f_lbl}]{RESET} {b_str}{BOLD}{d.title}{RESET}"))
+
+        lv = f" Lv.{d.author.level}" if d.author.level is not None else ""
+        bm = f" ★已藏" if d.bookmarked else ""
+        vote_s = f" 👍{d.like_count}"
+        meta = (
+            f"{t.green}{d.author.username}{RESET}{t.muted}{lv} (UID {d.author.uid}) · "
+            f"{format_abs_time(d.created_ts, d.created_at)} · "
+            f"阅 {d.view_count} · 回 {d.reply_count}{vote_s}{bm} · {d.layout}{RESET}"
+        )
+        out.append(RenderedLine(meta))
+        if d.listing:
+            lst = d.listing
+            l_txt = "  ".join(
+                str(x)
+                for x in (lst.get("intent_label"), lst.get("category_name"), lst.get("price"), lst.get("status_label"))
+                if x
+            )
+            if l_txt:
+                out.append(RenderedLine(f"{t.yellow}{BOLD}[集市信息卡] {l_txt}{RESET}"))
+
+        out.append(RenderedLine(f"{t.divider}{'═' * max(20, width - 2)}{RESET}"))
+        out.extend(render_markdown_lines(d.body_md or "（无正文）", max(30, width - 2), palette=pal, indent="  ", images=d.images))
+
+        def _append_reply(r: ReplyItem, badge: str = "") -> None:
+            out.append(RenderedLine(f"{t.divider}  {'─' * max(16, width - 4)}{RESET}"))
+            op_s = f" {t.magenta}[楼主]{RESET}" if r.is_op else ""
+            lit_s = f" {t.yellow}💡{r.light_count}{RESET}" if r.light_count > 0 else ""
+            dev_s = f" {t.muted}来自 {r.device}{RESET}" if r.device else ""
+            bdg = f" {t.yellow}{BOLD}{badge}{RESET}" if badge else ""
+            ts = format_relative_time(r.created_ts, r.created_at[:16])
+            out.append(
+                RenderedLine(
+                    f"  {t.magenta}{BOLD}#{r.no}{RESET}{bdg} {t.green}{BOLD}{r.author.username}{RESET}{op_s} "
+                    f"{t.muted}{ts}{RESET}{lit_s}{dev_s}"
+                )
+            )
+            out.extend(render_markdown_lines(r.body_md or "", max(30, width - 2), palette=pal, indent="    ", images=r.images))
+            if r.box and r.box.replies:
+                for sr in r.box.replies:
+                    to_s = f" → {t.accent}{sr.to_user.username}{RESET}" if sr.to_user else ""
+                    s_op = f" {t.magenta}[楼主]{RESET}" if sr.is_op else ""
+                    s_lit = f" {t.yellow}💡{sr.light_count}{RESET}" if sr.light_count else ""
+                    s_body = " ".join((sr.body_md or "").splitlines()).strip()
+                    line = f"      {t.divider}│{RESET} {t.magenta}#{sr.no}{RESET} {t.green}{sr.author.username}{RESET}{s_op}{to_s}: {s_body}{s_lit}"
+                    out.append(RenderedLine(line))
+                if r.box.total > len(r.box.replies):
+                    more = r.box.total - len(r.box.replies)
+                    out.append(RenderedLine(f"      {t.muted}└─ 还有 {more} 条楼中楼（输入 /floor {r.no} 展开）{RESET}"))
+
+        if d.pinned_replies and not self.post_only_op:
+            out.append(RenderedLine(""))
+            out.append(RenderedLine(f"{t.yellow}{BOLD}── 置顶回帖 ──{RESET}"))
+            for pr in d.pinned_replies:
+                _append_reply(pr, "[置顶]")
+
+        if d.top_lit and not self.post_only_op:
+            out.append(RenderedLine(""))
+            out.append(RenderedLine(f"{t.yellow}{BOLD}── 亮了的回帖 ──{RESET}"))
+            for lr in d.top_lit[:4]:
+                _append_reply(lr, "[亮了]")
+
+        replies = [r for r in d.replies if (not self.post_only_op or r.is_op)]
+        out.append(RenderedLine(""))
+        hdr = f"── 只看楼主 ({len(replies)} 条) ──" if self.post_only_op else f"── 回复区（第 {self.post_page_idx + 1} 页 · 共 {d.reply_count} 条）──"
+        out.append(RenderedLine(f"{t.accent}{BOLD}{hdr}{RESET}"))
+        if not replies:
+            out.append(RenderedLine(f"  {t.muted}（本页暂无符合条件的回复）{RESET}"))
+        else:
+            for r in replies:
+                _append_reply(r)
+        if d.images:
+            out.append(RenderedLine(""))
+            out.append(RenderedLine(f"{t.muted}含 {len(d.images)} 张图片（输入 /image 1 原生高清预览）{RESET}"))
+        return out
+
+    def render(self) -> None:
+        cols, rows = shutil.get_terminal_size((100, 30))
+        cols = max(60, cols)
+        rows = max(16, rows)
+        t = self.theme
+        self._click_regions.clear()
+
+        buf: list[str] = ["\x1b[?25l\x1b[H"]
+
+        # Row 1: Top bar
+        brand = f"{t.accent}{BOLD} 🫓 烧饼论坛 sb.sb {RESET}{t.muted}v{__version__}{RESET}"
+        with self._bg_lock:
+            st = self.login_status
+            u_n = self.unread_notifications
+            u_m = self.unread_messages
+            u_inf = self.update_info
+
+        right_parts: list[str] = []
+        if u_inf and u_inf.has_update:
+            right_parts.append(f"{t.yellow}[有更新 /update]{RESET}")
+        if st.logged_in and st.me:
+            me = st.me
+            lv_s = f"Lv.{me.level}" if me.level is not None else ""
+            pts_s = f"🫓{me.points}" if me.points is not None else ""
+            right_parts.append(f"{t.green}{BOLD}{me.username}{RESET} {t.accent}{lv_s}{RESET} {t.yellow}{pts_s}{RESET}")
+            if u_n > 0:
+                right_parts.append(f"{t.red}{BOLD}🔔{u_n}未读{RESET}")
+            if (u_m or 0) > 0:
+                right_parts.append(f"{t.magenta}{BOLD}✉{u_m}私信{RESET}")
+        else:
+            right_parts.append(f"{t.muted}访客模式（sb login 登录）{RESET}")
+
+        right_str = "  ".join(p for p in right_parts if p) + " "
+        gap = max(1, cols - visible_width(brand) - visible_width(right_str))
+        buf.append(f"{brand}{' ' * gap}{right_str}\x1b[K\n")
+        if st.logged_in:
+            r_vis = visible_width(right_str)
+            self._click_regions.append(_ClickRegion(1, max(1, cols - r_vis), cols, "notify"))
+
+        # Row 2: Tab bar (list view) or breadcrumb/context bar
+        if self.view == "list":
+            tab_line = " "
+            cur_col = 2
+            for idx, tab in enumerate(TUI_TABS):
+                lbl = f" {tab.label} "
+                lw = display_width(lbl)
+                if cur_col + lw >= cols - 1:
+                    break
+                if idx == self.tab_idx and not self.special_mode:
+                    tab_line += f"{t.tab_active}{lbl}{RESET}"
+                else:
+                    tab_line += f"{t.muted}{lbl}{RESET}"
+                self._click_regions.append(_ClickRegion(2, cur_col, cur_col + lw - 1, "tab", idx))
+                cur_col += lw
+            buf.append(f"{tab_line}\x1b[K\n")
+        else:
+            ctx_map = {
+                "post": f" 帖子详情 · ←/→ 翻页 · Tab 选楼层回复 · /op 只看楼主 · /layout 切布局 · Esc 返回",
+                "floor": f" 楼中楼展开 · ↑/↓ 滚动 · Esc 返回帖子",
+                "user": f" 用户主页 · ←/→ 切换主题/回帖 · Esc 返回",
+                "notify": f" 通知中心 · ←/→ 切换分类/私信 · Enter 打开 · /notify read 全部已读 · Esc 返回",
+                "dm": f" 私信对话 · 直接输入回车发送 · Esc 返回",
+                "points": f" 烧饼明细 · ↑/↓ 滚动 · Esc 返回",
+                "help": f" 帮助与快捷键 · ↑/↓ 滚动 · Esc 返回",
+            }
+            ctx = truncate_display(ctx_map.get(self.view, ""), cols - 2)
+            buf.append(f"{t.muted}{ctx}{RESET}\x1b[K\n")
+
+        # Row 3: Top divider
+        buf.append(f"{t.divider}{'─' * cols}{RESET}\x1b[K\n")
+
+        # Slash popup sizing
+        popup_cmds = filter_slash_commands(self.input_buf) if self.input_buf.startswith("/") else []
+        popup_rows = min(8, len(popup_cmds)) if popup_cmds else 0
+        if popup_cmds:
+            self.popup_sel = max(0, min(self.popup_sel, len(popup_cmds) - 1))
+
+        # Body area: rows 4 .. rows - 3 - popup_rows
+        footer_rows = 3  # divider + status + input
+        body_height = max(4, rows - 3 - footer_rows - popup_rows)
+
+        body_lines = self._render_body_lines(cols, body_height)
+        for i in range(body_height):
+            ln = body_lines[i] if i < len(body_lines) else ""
+            buf.append(f"{ln}\x1b[K\n")
+
+        # Optional slash command popup menu
+        if popup_rows > 0:
+            start_p = max(0, self.popup_sel - popup_rows + 1)
+            visible_p = popup_cmds[start_p : start_p + popup_rows]
+            base_row = 4 + body_height
+            for i, sc in enumerate(visible_p):
+                real_idx = start_p + i
+                row_num = base_row + i
+                usage_s = pad_display(sc.usage, min(32, max(18, cols // 3)))
+                desc_s = truncate_display(sc.desc, max(12, cols - display_width(usage_s) - 6))
+                if real_idx == self.popup_sel:
+                    line = f"{t.popup_sel} ▸ {usage_s}  {desc_s}{' ' * max(0, cols - display_width(usage_s) - display_width(desc_s) - 5)}{RESET}"
+                else:
+                    line = f"{t.popup_bg}   {t.yellow}{usage_s}{RESET}{t.popup_bg}  {t.muted}{desc_s}{RESET}"
+                buf.append(f"{line}\x1b[K\n")
+                self._click_regions.append(_ClickRegion(row_num, 1, cols, "popup", sc.cmd))
+
+        # Footer divider
+        buf.append(f"{t.divider}{'─' * cols}{RESET}\x1b[K\n")
+
+        # Status bar
+        lvl_col = {"ok": t.green, "warn": t.yellow, "err": t.red}.get(self.status_level, t.muted)
+        st_txt = truncate_display(self.status_msg, cols - 2)
+        buf.append(f" {lvl_col}{st_txt}{RESET}\x1b[K\n")
+
+        # Input prompt row
+        if self.view == "post" and self.current_topic:
+            prompt_lbl = "回复> "
+        elif self.view == "dm" and self.current_dm:
+            prompt_lbl = "私信> "
+        else:
+            prompt_lbl = "sb> "
+        max_in_w = max(10, cols - display_width(prompt_lbl) - 2)
+        shown_in = truncate_display(self.input_buf, max_in_w) if display_width(self.input_buf) > max_in_w else self.input_buf
+        placeholder = ""
+        if not self.input_buf:
+            if self.view == "post":
+                placeholder = f"{t.muted}输入回复回车发送，按 Tab 选楼层，或输入 / 命令...{RESET}"
+            elif self.view == "dm":
+                placeholder = f"{t.muted}输入私信内容回车发送，或 Esc 返回...{RESET}"
+            else:
+                placeholder = f"{t.muted}Enter 打开选中帖 · 输入关键词搜索 · 输入 / 弹出命令菜单{RESET}"
+        buf.append(f"{t.accent}{BOLD}{prompt_lbl}{RESET}{shown_in}{placeholder}\x1b[K")
+
+        # Position cursor at input
+        cursor_col = display_width(prompt_lbl) + display_width(self.input_buf[: self.input_cursor]) + 1
+        cursor_col = min(cols, max(1, cursor_col))
+        buf.append(f"\x1b[{rows};{cursor_col}H\x1b[?25h")
+
+        sys.stdout.write("".join(buf))
+        sys.stdout.flush()
+
+    def _render_body_lines(self, cols: int, height: int) -> list[str]:
+        t = self.theme
+        if self.view == "list":
+            return self._render_list_body(cols, height)
+        if self.view == "post":
+            all_lines = self._build_post_rendered_lines(cols)
+            self._post_lines_cache = all_lines
+            max_scroll = max(0, len(all_lines) - height)
+            self.post_scroll = max(0, min(self.post_scroll, max_scroll))
+            return [rl.text for rl in all_lines[self.post_scroll : self.post_scroll + height]]
+        if self.view == "floor":
+            return self._render_floor_body(cols, height)
+        if self.view == "user":
+            return self._render_user_body(cols, height)
+        if self.view == "notify":
+            return self._render_notify_body(cols, height)
+        if self.view == "dm":
+            return self._render_dm_body(cols, height)
+        if self.view == "points":
+            return self._render_points_body(cols, height)
+        if self.view == "help":
+            return self._render_help_body(cols, height)
+        return [f" {t.muted}（空白视图）{RESET}"]
+
+    def _render_list_body(self, cols: int, height: int) -> list[str]:
+        t = self.theme
+        if not self.topics:
+            return [f" {t.muted}（暂无帖子，按 Ctrl+R 刷新或切换版块）{RESET}"]
+
+        if self.list_sel >= len(self.topics):
+            self.list_sel = max(0, len(self.topics) - 1)
+        if self.list_sel < self.list_scroll:
+            self.list_scroll = self.list_sel
+        elif self.list_sel >= self.list_scroll + height:
+            self.list_scroll = self.list_sel - height + 1
+
+        idx_w = 3
+        cat_w = 6
+        stats_w = 10
+        author_w = 12
+        time_w = 8
+        title_w = max(18, cols - idx_w - cat_w - stats_w - author_w - time_w - 11)
+
+        out: list[str] = []
+        for offset in range(height):
+            idx = self.list_scroll + offset
+            if idx >= len(self.topics):
+                break
+            item = self.topics[idx]
+            row_num = 4 + offset
+            self._click_regions.append(_ClickRegion(row_num, 1, cols, "topic", idx))
+
+            f_lbl = forum_short(item.forum_slug, item.forum_name)
+            rel_t = format_relative_time(item.active_ts, item.created_at[:10])
+            badges: list[str] = []
+            if item.pinned or item.pinned_here:
+                badges.append("[顶]")
+            if item.featured:
+                badges.append("[精]")
+            if item.kind:
+                badges.append(f"[{kind_label(item.kind)}]")
+            if item.closed:
+                badges.append("[锁]")
+            title_txt = ((" ".join(badges) + " ") if badges else "") + item.title
+            stats_txt = f"{format_count(item.reply_count) or '0'}/{format_count(item.view_count) or '0'}"
+
+            is_sel = idx == self.list_sel
+            if is_sel:
+                plain_row = (
+                    f"▸{pad_display(str(idx + 1), idx_w, 'right')} "
+                    f"{pad_display(f'[{f_lbl}]', cat_w)} "
+                    f"{pad_display(title_txt, title_w)} "
+                    f"{pad_display(stats_txt, stats_w, 'right')} "
+                    f"{pad_display(item.author.username, author_w)} "
+                    f"{pad_display(rel_t, time_w, 'right')}"
+                )
+                out.append(f"{t.sel_bg}{BOLD}{truncate_display(plain_row, cols)}{RESET}")
+            else:
+                fc = t.forum_color(item.forum_slug)
+                row = (
+                    f" {t.muted}{pad_display(str(idx + 1), idx_w, 'right')}{RESET} "
+                    f"{fc}{pad_display(f'[{f_lbl}]', cat_w)}{RESET} "
+                    f"{t.text}{pad_display(title_txt, title_w)}{RESET} "
+                    f"{t.muted}{pad_display(stats_txt, stats_w, 'right')}{RESET} "
+                    f"{t.green}{pad_display(item.author.username, author_w)}{RESET} "
+                    f"{t.muted}{pad_display(rel_t, time_w, 'right')}{RESET}"
+                )
+                out.append(row)
+        return out
+
+    def _render_floor_body(self, cols: int, height: int) -> list[str]:
+        t = self.theme
+        box = self.current_floor_box
+        if not box:
+            return [f" {t.muted}（无楼中楼数据）{RESET}"]
+        pal = self._md_palette()
+        lines: list[str] = [
+            f" {t.accent}{BOLD}第 #{self.current_floor_no} 楼的楼中楼（共 {box.total} 条）{RESET}",
+            f" {t.divider}{'─' * max(20, cols - 2)}{RESET}",
+        ]
+        for r in box.replies:
+            to_s = f" → {t.accent}{r.to_user.username}{RESET}" if r.to_user else ""
+            op_s = f" {t.magenta}[楼主]{RESET}" if r.is_op else ""
+            lit_s = f" {t.yellow}💡{r.light_count}{RESET}" if r.light_count else ""
+            ts = format_relative_time(r.created_ts, r.created_at[:16])
+            lines.append(f"  {t.magenta}{BOLD}#{r.no}{RESET} {t.green}{r.author.username}{RESET}{op_s}{to_s} {t.muted}{ts}{RESET}{lit_s}")
+            for rl in render_markdown_lines(r.body_md or "", max(30, cols - 4), palette=pal, indent="    "):
+                lines.append(rl.text)
+        max_s = max(0, len(lines) - height)
+        self.floor_scroll = max(0, min(self.floor_scroll, max_s))
+        return lines[self.floor_scroll : self.floor_scroll + height]
+
+    def _render_user_body(self, cols: int, height: int) -> list[str]:
+        t = self.theme
+        u = self.current_user
+        if not u:
+            return [f" {t.muted}（未加载用户）{RESET}"]
+        lines: list[str] = []
+        dot = f"{t.green}● 在线{RESET}" if u.online else f"{t.muted}○ 离线{RESET}"
+        lv = f"Lv.{u.level} {u.level_name}".strip() if u.level is not None else ""
+        lines.append(f" {t.accent}{BOLD}{u.username}{RESET} {t.muted}UID {u.uid}{RESET}  {t.yellow}{lv}{RESET}  {dot}")
+        if u.bio:
+            lines.append(f" {t.muted}简介: {truncate_display(u.bio, cols - 8)}{RESET}")
+        if u.locked:
+            lines.append(f" {t.yellow}该用户设置了个人主页仅登录用户可见。{RESET}")
+        else:
+            stats = f"主题 {u.topic_count} | 回帖 {u.reply_count} | 关注 {u.following_count} | 粉丝 {u.follower_count}"
+            if u.points is not None:
+                stats += f" | 烧饼 🫓{u.points}"
+            if u.growth is not None:
+                stats += f" | 成长值 🚀{u.growth}"
+            lines.append(f" {t.muted}{stats}{RESET}")
+        t_lbl = f"{t.tab_active} 主题({len(self.user_topics)}) {RESET}" if self.user_tab == "topics" else f"{t.muted} 主题({len(self.user_topics)}) {RESET}"
+        r_lbl = f"{t.tab_active} 回帖({len(self.user_replies)}) {RESET}" if self.user_tab == "replies" else f"{t.muted} 回帖({len(self.user_replies)}) {RESET}"
+        lines.append(f" {t_lbl}  {r_lbl}")
+        lines.append(f" {t.divider}{'─' * max(20, cols - 2)}{RESET}")
+
+        if self.user_tab == "topics":
+            for it in self.user_topics:
+                ts = format_relative_time(it.active_ts, it.created_at[:10])
+                lines.append(f"  {t.accent}[{forum_short(it.forum_slug, it.forum_name)}]{RESET} {truncate_display(it.title, cols - 26)} {t.muted}#{it.topic_id} {ts}{RESET}")
+        else:
+            for r in self.user_replies:
+                ts = format_relative_time(r.created_ts, r.created_at[:16])
+                lines.append(f"  {t.magenta}#{r.no}{RESET} {BOLD}{truncate_display(r.topic_title, cols - 24)}{RESET} {t.muted}(#{r.topic_id}) {ts}{RESET}")
+                lines.append(f"    {t.muted}{truncate_display(' '.join(r.excerpt.splitlines()), cols - 6)}{RESET}")
+
+        max_s = max(0, len(lines) - height)
+        self.user_scroll = max(0, min(self.user_scroll, max_s))
+        return lines[self.user_scroll : self.user_scroll + height]
+
+    def _render_notify_body(self, cols: int, height: int) -> list[str]:
+        t = self.theme
+        tabs = [("all", "全部"), ("reply", "回复"), ("mention", "提及"), ("like", "支持"), ("light", "点亮"), ("points", "奖励"), ("system", "通知"), ("dm", "私信")]
+        tab_bar = " "
+        for k, lbl in tabs:
+            if k == self.notify_tab:
+                tab_bar += f"{t.tab_active} {lbl} {RESET}"
+            else:
+                tab_bar += f"{t.muted} {lbl} {RESET}"
+        lines: list[str] = [tab_bar, f" {t.divider}{'─' * max(20, cols - 2)}{RESET}"]
+
+        avail = max(1, height - 2)
+        if self.notify_tab == "dm":
+            items = self.conversations
+            if not items:
+                lines.append(f"  {t.muted}（暂无私信会话，或未授权 api:messages 权限）{RESET}")
+                return lines
+            self.notify_sel = max(0, min(self.notify_sel, len(items) - 1))
+            if self.notify_sel < self.notify_scroll:
+                self.notify_scroll = self.notify_sel
+            elif self.notify_sel >= self.notify_scroll + avail:
+                self.notify_scroll = self.notify_sel - avail + 1
+            for i in range(self.notify_scroll, min(len(items), self.notify_scroll + avail)):
+                c = items[i]
+                who = c.other.username if c.other else "已注销"
+                u_s = f"[{c.unread}未读] " if c.unread else ""
+                prev = truncate_display(c.preview.replace("\n", " "), max(16, cols - 30))
+                ts = format_relative_time(c.last_ts, c.last_at[:16])
+                if i == self.notify_sel:
+                    lines.append(f"{t.sel_bg}{BOLD} ▸ {u_s}{who}: {prev}  {ts}{RESET}")
+                else:
+                    lines.append(f"   {t.red}{u_s}{RESET}{t.green}{who}{RESET}: {prev}  {t.muted}{ts}{RESET}")
+            return lines
+
+        page = self.notify_page
+        n_items = page.notifications if page else []
+        if not n_items:
+            lines.append(f"  {t.muted}（暂无通知）{RESET}")
+            return lines
+        self.notify_sel = max(0, min(self.notify_sel, len(n_items) - 1))
+        if self.notify_sel < self.notify_scroll:
+            self.notify_scroll = self.notify_sel
+        elif self.notify_sel >= self.notify_scroll + avail:
+            self.notify_scroll = self.notify_sel - avail + 1
+        for i in range(self.notify_scroll, min(len(n_items), self.notify_scroll + avail)):
+            n = n_items[i]
+            dot = "●" if not n.read else "○"
+            who = n.sender.username if n.sender else "系统"
+            summary = n.topic_title or " ".join((n.content_md or n.content).splitlines())
+            summary = truncate_display(summary, max(16, cols - 32))
+            ts = format_relative_time(n.created_ts, n.created_at[:16])
+            if i == self.notify_sel:
+                lines.append(f"{t.sel_bg}{BOLD} ▸ {dot} [{n.kind_label}] {who}: {summary}  {ts}{RESET}")
+            else:
+                d_col = t.red if not n.read else t.muted
+                lines.append(f"   {d_col}{dot}{RESET} {t.yellow}[{n.kind_label}]{RESET} {t.green}{who}{RESET}: {summary}  {t.muted}{ts}{RESET}")
+        return lines
+
+    def _render_dm_body(self, cols: int, height: int) -> list[str]:
+        t = self.theme
+        th = self.current_dm
+        if not th:
+            return [f" {t.muted}（未选择会话）{RESET}"]
+        pal = self._md_palette()
+        who = th.other.username if th.other else "已注销用户"
+        lines: list[str] = [
+            f" {t.accent}{BOLD}与 {who} 的私信{RESET} {t.muted}({'在线' if th.online else '离线'} · 共 {th.total} 条){RESET}",
+            f" {t.divider}{'─' * max(20, cols - 2)}{RESET}",
+        ]
+        if th.blocked:
+            lines.append(f" {t.red}⚠ 双方存在拉黑关系，无法发送新消息。{RESET}")
+        for m in th.messages:
+            sender = f"{t.accent}{BOLD}我{RESET}" if m.from_me else f"{t.green}{BOLD}{who}{RESET}"
+            ts = format_abs_time(m.created_ts, m.created_at[:16])
+            lines.append(f"  {sender}  {t.muted}{ts}{RESET}")
+            for rl in render_markdown_lines(m.content_md or m.content, max(30, cols - 6), palette=pal, indent="    "):
+                lines.append(rl.text)
+        max_s = max(0, len(lines) - height)
+        self.dm_scroll = max(0, min(self.dm_scroll, max_s))
+        return lines[self.dm_scroll : self.dm_scroll + height]
+
+    def _render_points_body(self, cols: int, height: int) -> list[str]:
+        t = self.theme
+        p = self.points_page
+        if not p:
+            return [f" {t.muted}（暂无烧饼明细）{RESET}"]
+        lines: list[str] = [
+            f" {t.yellow}{BOLD}🫓 当前烧饼: {p.points}{RESET}   {t.accent}🚀 成长值: {p.growth}{RESET}   {t.muted}(共 {p.total} 条记录){RESET}",
+            f" {t.divider}{'─' * max(20, cols - 2)}{RESET}",
+        ]
+        for e in p.entries:
+            sp = f"+{e.points}" if e.points > 0 else str(e.points)
+            col = t.green if e.points > 0 else (t.red if e.points < 0 else t.muted)
+            ts = format_abs_time(e.created_ts, e.created_at[:16])
+            note = f" · {e.note}" if e.note else ""
+            lines.append(f"  {t.muted}{pad_display(ts, 16)}{RESET}  {col}{BOLD}{pad_display(sp, 6, 'right')} 🫓{RESET}  {e.reason_label}{t.muted}{note} (余 {e.balance_points}){RESET}")
+        max_s = max(0, len(lines) - height)
+        self.points_scroll = max(0, min(self.points_scroll, max_s))
+        return lines[self.points_scroll : self.points_scroll + height]
+
+    def _render_help_body(self, cols: int, height: int) -> list[str]:
+        t = self.theme
+        lines = [
+            f" {t.accent}{BOLD}烧饼论坛 sb-cli 快捷键与命令帮助{RESET}",
+            f" {t.divider}{'─' * max(20, cols - 2)}{RESET}",
+            f"  {t.yellow}↑ / ↓ / 滚轮{RESET}  选择帖子或滚动页面（命令菜单上下选择）",
+            f"  {t.yellow}← / →{RESET}         首页切版块 / 帖子页翻页 / 通知与用户页切标签",
+            f"  {t.yellow}PgUp / PgDn{RESET}   翻页或大步滚动",
+            f"  {t.yellow}Enter{RESET}         首页打开选中帖（有输入则搜索）；帖子/私信页直接发送",
+            f"  {t.yellow}Tab{RESET}           斜杠命令补全；帖子页循环选楼层填入 `@作者 #楼层 `",
+            f"  {t.yellow}Esc{RESET}           清空输入 / 返回上一级页面",
+            f"  {t.yellow}Ctrl+R{RESET}        刷新当前页面",
+            f"  {t.yellow}Ctrl+C / Ctrl+D{RESET} 退出",
+            "",
+            f" {t.accent}{BOLD}斜杠命令列表{RESET}",
+        ]
+        for sc in SLASH_COMMANDS:
+            lines.append(f"  {t.yellow}{pad_display(sc.usage, 30)}{RESET}  {t.muted}{sc.desc}{RESET}")
+        max_s = max(0, len(lines) - height)
+        self.help_scroll = max(0, min(self.help_scroll, max_s))
+        return lines[self.help_scroll : self.help_scroll + height]
+
+    # ── Input & Key Handling ─────────────────────────────────────
+
+    def _handle_key(self, key: str) -> None:
+        popup_cmds = filter_slash_commands(self.input_buf) if self.input_buf.startswith("/") else []
+
+        if key in ("\x03", "\x04"):  # Ctrl+C / Ctrl+D
+            self.running = False
+            return
+        if key == "\x12":  # Ctrl+R
+            self._execute_slash("/refresh")
+            return
+        if key == "ESC":
+            if self.input_buf:
+                self.input_buf = ""
+                self.input_cursor = 0
+                self.popup_sel = 0
+            elif self.view != "list":
+                self._go_back()
+            return
+        if key == "\t":
+            if popup_cmds:
+                chosen = popup_cmds[self.popup_sel % len(popup_cmds)].cmd
+                self.input_buf = chosen + " "
+                self.input_cursor = len(self.input_buf)
+                self.popup_sel = 0
+                return
+            if self.view == "post" and self.current_topic and self.current_topic.replies:
+                floors = self.current_topic.replies
+                self.post_tab_floor_idx = (self.post_tab_floor_idx + 1) % len(floors)
+                fl = floors[self.post_tab_floor_idx]
+                self.input_buf = f"@{fl.author.username} #{fl.no} "
+                self.input_cursor = len(self.input_buf)
+                self.set_status(f"已选中 #{fl.no} ({fl.author.username})，继续输入回复内容按 Enter 发送", "info")
+            return
+        if key in ("\r", "\n"):
+            if popup_cmds and self.input_buf.strip() == "/":
+                chosen = popup_cmds[self.popup_sel % len(popup_cmds)].cmd
+                self.input_buf = chosen + " "
+                self.input_cursor = len(self.input_buf)
+                return
+            raw = self.input_buf
+            self.input_buf = ""
+            self.input_cursor = 0
+            self.popup_sel = 0
+            self.execute_input(raw)
+            return
+        if key in ("\x7f", "\x08"):  # Backspace
+            if self.input_cursor > 0:
+                self.input_buf = self.input_buf[: self.input_cursor - 1] + self.input_buf[self.input_cursor :]
+                self.input_cursor -= 1
+                self.popup_sel = 0
+            return
+        if key == "UP":
+            if popup_cmds:
+                self.popup_sel = (self.popup_sel - 1) % len(popup_cmds)
+            elif self.view == "list":
+                self.list_sel = max(0, self.list_sel - 1)
+            elif self.view == "post":
+                self.post_scroll = max(0, self.post_scroll - 3)
+            elif self.view == "floor":
+                self.floor_scroll = max(0, self.floor_scroll - 3)
+            elif self.view == "user":
+                self.user_scroll = max(0, self.user_scroll - 3)
+            elif self.view == "notify":
+                self.notify_sel = max(0, self.notify_sel - 1)
+            elif self.view == "dm":
+                self.dm_scroll = max(0, self.dm_scroll - 3)
+            elif self.view == "points":
+                self.points_scroll = max(0, self.points_scroll - 3)
+            elif self.view == "help":
+                self.help_scroll = max(0, self.help_scroll - 3)
+            return
+        if key == "DOWN":
+            if popup_cmds:
+                self.popup_sel = (self.popup_sel + 1) % len(popup_cmds)
+            elif self.view == "list":
+                if self.topics:
+                    self.list_sel = min(len(self.topics) - 1, self.list_sel + 1)
+            elif self.view == "post":
+                self.post_scroll += 3
+            elif self.view == "floor":
+                self.floor_scroll += 3
+            elif self.view == "user":
+                self.user_scroll += 3
+            elif self.view == "notify":
+                self.notify_sel += 1
+            elif self.view == "dm":
+                self.dm_scroll += 3
+            elif self.view == "points":
+                self.points_scroll += 3
+            elif self.view == "help":
+                self.help_scroll += 3
+            return
+        if key == "LEFT":
+            if self.input_buf:
+                self.input_cursor = max(0, self.input_cursor - 1)
+            elif self.view == "list":
+                self._select_tab(self.tab_idx - 1)
+            elif self.view == "post":
+                self._page_prev()
+            elif self.view == "user":
+                self.user_tab = "topics" if self.user_tab == "replies" else "replies"
+                self.user_scroll = 0
+            elif self.view == "notify":
+                order = ["all", "reply", "mention", "like", "light", "points", "system", "dm"]
+                idx = order.index(self.notify_tab) if self.notify_tab in order else 0
+                self.open_notifications(order[(idx - 1) % len(order)])
+            return
+        if key == "RIGHT":
+            if self.input_buf:
+                self.input_cursor = min(len(self.input_buf), self.input_cursor + 1)
+            elif self.view == "list":
+                self._select_tab(self.tab_idx + 1)
+            elif self.view == "post":
+                self._page_next()
+            elif self.view == "user":
+                self.user_tab = "replies" if self.user_tab == "topics" else "topics"
+                self.user_scroll = 0
+            elif self.view == "notify":
+                order = ["all", "reply", "mention", "like", "light", "points", "system", "dm"]
+                idx = order.index(self.notify_tab) if self.notify_tab in order else 0
+                self.open_notifications(order[(idx + 1) % len(order)])
+            return
+        if key == "PGDN":
+            if self.view == "list":
+                self._page_next()
+            elif self.view == "post":
+                self.post_scroll += 15
+            elif self.view == "floor":
+                self.floor_scroll += 15
+            elif self.view == "dm":
+                self.dm_scroll += 15
+            return
+        if key == "PGUP":
+            if self.view == "list":
+                self._page_prev()
+            elif self.view == "post":
+                self.post_scroll = max(0, self.post_scroll - 15)
+            elif self.view == "floor":
+                self.floor_scroll = max(0, self.floor_scroll - 15)
+            elif self.view == "dm":
+                self.dm_scroll = max(0, self.dm_scroll - 15)
+            return
+        if key.startswith("MOUSE:"):
+            self._handle_mouse(key)
+            return
+
+        # Printable character insertion
+        if len(key) >= 1 and ord(key[0]) >= 32:
+            self.input_buf = self.input_buf[: self.input_cursor] + key + self.input_buf[self.input_cursor :]
+            self.input_cursor += len(key)
+            self.popup_sel = 0
+
+    def _handle_mouse(self, token: str) -> None:
+        m = re.match(r"^MOUSE:(\d+):(\d+):(\d+):([Mm])$", token)
+        if not m:
+            return
+        btn, col, row, state = int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4)
+        if btn == 64:  # Wheel up
+            self._handle_key("UP")
+            return
+        if btn == 65:  # Wheel down
+            self._handle_key("DOWN")
+            return
+        if btn != 0 or state != "M":
+            return
+        for reg in self._click_regions:
+            if reg.row == row and reg.col_start <= col <= reg.col_end:
+                if reg.action == "tab":
+                    self._select_tab(int(reg.payload))
+                elif reg.action == "topic":
+                    idx = int(reg.payload)
+                    if 0 <= idx < len(self.topics):
+                        if self.list_sel == idx:
+                            self.open_topic(self.topics[idx].topic_id)
+                        else:
+                            self.list_sel = idx
+                elif reg.action == "notify":
+                    self.open_notifications("all")
+                elif reg.action == "popup":
+                    self.input_buf = str(reg.payload) + " "
+                    self.input_cursor = len(self.input_buf)
+                return
+
+    # ── Raw Terminal Loop ────────────────────────────────────────
+
+    def _enter_raw_mode(self) -> None:
+        fd = sys.stdin.fileno()
+        self._orig_termios = termios.tcgetattr(fd)
+        tty.setraw(fd)
+        # Alternate screen + SGR mouse tracking
+        sys.stdout.write("\x1b[?1049h\x1b[?1000h\x1b[?1006h")
+        sys.stdout.flush()
+
+    def _leave_raw_mode(self) -> None:
+        sys.stdout.write("\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l")
+        sys.stdout.flush()
+        if self._orig_termios is not None:
+            try:
+                termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, self._orig_termios)
+            except termios.error:
+                pass
+
+    def _probe_osc11(self) -> None:
+        if self.cfg.effective_theme() != "auto" or self._detected_bg is not None:
+            return
+        fd = sys.stdin.fileno()
+        try:
+            sys.stdout.write("\x1b]11;?\x07")
+            sys.stdout.flush()
+            rlist, _, _ = select.select([fd], [], [], 0.12)
+            if rlist:
+                raw = os.read(fd, 128).decode("ascii", errors="ignore")
+                bg = parse_osc11_theme(raw)
+                if bg:
+                    self._detected_bg = bg
+                    self._apply_theme("auto")
+        except OSError:
+            pass
+
+    def _read_key(self, timeout: float = 0.25) -> str | None:
+        fd = sys.stdin.fileno()
+        rlist, _, _ = select.select([fd], [], [], timeout)
+        if not rlist:
+            return None
+        b = os.read(fd, 1)
+        if not b:
+            return None
+        if b == b"\x1b":
+            r2, _, _ = select.select([fd], [], [], 0.03)
+            if not r2:
+                return "ESC"
+            seq = os.read(fd, 32).decode("ascii", errors="ignore")
+            if seq.startswith("[<"):
+                m = re.match(r"^\[<(\d+);(\d+);(\d+)([Mm])", seq)
+                if m:
+                    return f"MOUSE:{m.group(1)}:{m.group(2)}:{m.group(3)}:{m.group(4)}"
+                return None
+            if seq == "[A":
+                return "UP"
+            if seq == "[B":
+                return "DOWN"
+            if seq == "[C":
+                return "RIGHT"
+            if seq == "[D":
+                return "LEFT"
+            if seq == "[5~":
+                return "PGUP"
+            if seq == "[6~":
+                return "PGDN"
+            return None
+
+        # Multi-byte UTF-8 decoding
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        ch = decoder.decode(b, final=False)
+        while not ch:
+            r3, _, _ = select.select([fd], [], [], 0.02)
+            if not r3:
+                ch = decoder.decode(b"", final=True)
+                break
+            ch = decoder.decode(os.read(fd, 1), final=False)
+        return ch
+
+    def run(self) -> int:
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            print("错误: 全屏交互界面需要在终端 TTY 中运行（非交互环境请使用子命令，如 `sb list`）。", file=sys.stderr)
+            return 1
+
+        def _on_resize(_signum: int, _frame: Any) -> None:
+            self._needs_redraw.set()
+
+        old_winch = signal.signal(signal.SIGWINCH, _on_resize)
+        self._enter_raw_mode()
+        try:
+            self._probe_osc11()
+            self._start_background_threads()
+            if self._initial_topic:
+                self.open_topic(self._initial_topic)
+            else:
+                self.load_topic_list(reset_pages=True)
+            self.render()
+            while self.running:
+                key = self._read_key(timeout=0.25)
+                if key is not None:
+                    self._handle_key(key)
+                    self.render()
+                elif self._needs_redraw.is_set():
+                    self._needs_redraw.clear()
+                    self.render()
+        finally:
+            self._stop_event.set()
+            signal.signal(signal.SIGWINCH, old_winch)
+            self._leave_raw_mode()
+        return 0
+
+
+def run_tui(*, cfg: Config | None = None, forum: str = "", topic_id: int | None = None) -> int:
+    app = SBApp(cfg=cfg, initial_forum=forum, initial_topic=topic_id)
+    return app.run()

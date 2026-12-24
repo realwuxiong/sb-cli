@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sb-cli"
+version = "0.1.0"
+description = "A lightweight CLI & full-screen TUI client for sb.sb (烧饼论坛)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+images = ["Pillow>=10.0"]
+
+[project.scripts]
+sb = "sb_cli.cli:main"
+sbcli = "sb_cli.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["sb_cli*"]
