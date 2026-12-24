@@ -8,6 +8,7 @@ browser Cookie / Copy-as-cURL session (no OIDC app registration required).
 from __future__ import annotations
 
 import gzip
+import hashlib
 import html as html_mod
 import json
 import re
@@ -39,6 +40,7 @@ from sb_cli.parsers import (
     UserProfile,
     abs_url,
     extract_topic_id,
+    extract_topic_target,
     forum_short,
     html_to_markdown,
     html_to_plain_text,
@@ -566,13 +568,13 @@ def parse_web_notifications_html(html_text: str, *, base_url: str = "https://sb.
     items: list[NotificationItem] = []
     # Split HTML5 <li class="post-item notification-item ..."> (closing </li> is omitted by sb.sb)
     chunks = re.split(r'(?=<li\s+class="[^"]*notification-item\b)', html_text or "")[1:]
-    for idx, li in enumerate(chunks, 1):
+    for li in chunks:
         # Stop at closing </ul> if last item
         ul_end = li.find("</ul>")
         if ul_end != -1:
             li = li[:ul_end]
-        head = li[:160]
-        is_unread = ("unread" in head.lower())
+        opening = re.match(r'<li\s+class="([^"]*)"', li)
+        is_unread = bool(opening and any(cls == "unread" or cls.endswith("-unread") for cls in opening[1].split()))
 
         kind_lbl = "通知"
         m_k = re.search(r'class="[^"]*notification-kind[^"]*"[^>]*>(.*?)</span>', li, re.S)
@@ -593,12 +595,9 @@ def parse_web_notifications_html(html_text: str, *, base_url: str = "https://sb.
                 sender = UserBrief(uid=0, username=html_to_plain_text(m_sys.group(1)) or "系统")
 
         m_t = re.search(r'href="(/t/(\d+)/[^"]*)"[^>]*>(.*?)</a>', li, re.S)
-        tid = int(m_t.group(2)) if m_t else None
-        t_url = abs_url(m_t.group(1), base_url) if m_t else ""
+        t_url = abs_url(html_mod.unescape(m_t.group(1)), base_url) if m_t else ""
+        tid, rno, rid = extract_topic_target(t_url)
         t_title = html_to_plain_text(m_t.group(3)) if m_t else ""
-        rno = None
-        if m_t:
-            _, rno = extract_topic_id(m_t.group(1))
 
         m_tm = re.search(r'<time[^>]*datetime="([^"]+)"', li)
         cat = m_tm.group(1) if m_tm else ""
@@ -611,9 +610,12 @@ def parse_web_notifications_html(html_text: str, *, base_url: str = "https://sb.
             content_plain = html_to_plain_text(li)
             content_md = content_plain
 
+        # The site supplies no notification ID in the page. A row number shifts with every new notification.
+        key = json.dumps([kind_key, sender.uid if sender else None, cat, t_url, content_plain])
+        notification_id = int.from_bytes(hashlib.sha256(key.encode()).digest()[:6], "big")
         items.append(
             NotificationItem(
-                id=idx,
+                id=notification_id,
                 kind=kind_key,
                 kind_label=kind_lbl,
                 content=content_plain,
@@ -625,6 +627,7 @@ def parse_web_notifications_html(html_text: str, *, base_url: str = "https://sb.
                 topic_id=tid,
                 topic_title=t_title,
                 topic_url=t_url,
+                reply_id=rid,
                 reply_no=rno,
             )
         )
@@ -956,8 +959,15 @@ class SBWebSession:
             return self._cached_me.uid
         return self.fetch_me().uid
 
-    def fetch_locked_topic(self, topic_id: int) -> TopicDetail:
-        status, final_url, _, body = self._request(f"/t/{int(topic_id)}/")
+    def fetch_locked_topic(
+        self, topic_id: int, *, reply: int | None = None, reply_id: int | None = None,
+    ) -> TopicDetail:
+        path = f"/t/{int(topic_id)}/"
+        if reply_id is not None:
+            path += f"?reply_id={reply_id}"
+        elif reply is not None:
+            path += f"?reply={reply}"
+        status, final_url, _, body = self._request(path)
         if "/login/" in final_url:
             raise WebAuthExpiredError("Cookie 已失效，无法查看该登录可见主题。")
         if status != 200:

@@ -65,6 +65,7 @@ from sb_cli.parsers import (
     POSTABLE_FORUMS,
     TopicSummary,
     extract_topic_id,
+    extract_topic_target,
     forum_short,
     kind_label,
     normalize_forum,
@@ -325,14 +326,18 @@ def cmd_post(args: argparse.Namespace) -> int:
         print(render_floor_box(tid, args.floor, box))
         return 0
 
+    _, _, target_reply_id = extract_topic_target(args.target)
     reply_no = args.reply if args.reply is not None else target_rno
+    reply_id = args.reply_id
+    if reply_id is None and args.reply is None:
+        reply_id = target_reply_id
     try:
         detail = client.fetch_topic(
             tid,
             layout=args.layout or cfg.effective_layout(),
             order=args.order or "",
             reply=reply_no,
-            reply_id=args.reply_id,
+            reply_id=reply_id,
             cursor=args.cursor or "",
             limit=args.limit,
         )

@@ -75,7 +75,7 @@ from sb_cli.parsers import (
     TopicSummary,
     UserProfile,
     UserReplySummary,
-    extract_topic_id,
+    extract_topic_target,
     format_abs_time,
     format_count,
     format_relative_time,
@@ -628,6 +628,7 @@ class SBApp:
         self._post_lines_cache: list[RenderedLine] = []
         self._pending_post_scroll_bottom: bool = False
         self._pending_post_scroll_floor: int | None = None
+        self.post_focus_reply_no: int | None = None
 
         # Floor box overlay state
         self.current_floor_no: int = 0
@@ -949,13 +950,22 @@ class SBApp:
         self.current_topic = detail
         self.post_scroll = 0
         self._pending_post_scroll_bottom = scroll_to_bottom
-        self._pending_post_scroll_floor = reply_no or detail.focus_no
+        reply = detail.find_reply(reply_no=reply_no, reply_id=reply_id)
+        if reply is None and detail.focus_no is not None and (reply_no is None or reply_no == detail.focus_no):
+            reply = detail.find_reply(reply_no=detail.focus_no)
+        self.post_focus_reply_no = reply.no if reply else None
+        self._pending_post_scroll_floor = self.post_focus_reply_no
+        if reply is not None:
+            self.post_only_op = False
         self.post_tab_floor_idx = -1
         self._push_view("post")
         self._prefetch_post_inline_images(detail)
-        fl_hint = f" · 定位 #{reply_no}" if reply_no else ""
+        missing = reply is None and (reply_id is not None or reply_no not in (None, 0))
+        fl_hint = f" · 定位 #{reply.no}" if reply else ""
+        if missing:
+            fl_hint = " · 目标回复不可见或已删除"
         img_hint = f" · {len(detail.images)} 图" if detail.images else ""
-        self.set_status(f"#{detail.topic_id} · {detail.layout} · 回复 {detail.reply_count}{img_hint}{fl_hint}", "info")
+        self.set_status(f"#{detail.topic_id} · {detail.layout} · 回复 {detail.reply_count}{img_hint}{fl_hint}", "warn" if missing else "info")
 
     def open_floor_box(self, floor_no: int) -> None:
         if not self.current_topic:
@@ -996,26 +1006,25 @@ class SBApp:
         self.set_status(f"用户主页: {prof.username} (UID {prof.uid})", "ok")
 
     def open_notifications(self, tab: str | None = None) -> None:
-        if tab:
-            self.notify_tab = tab
+        target_tab = tab or self.notify_tab
         try:
-            if self.notify_tab == "dm":
+            if target_tab == "dm":
                 self.conversations = self.client.fetch_conversations()
-                self.notify_sel = 0
-                self.notify_scroll = 0
-                self._push_view("notify")
                 self.set_status(f"私信会话（共 {len(self.conversations)} 个）", "ok")
             else:
-                kinds = None if self.notify_tab == "all" else [self.notify_tab]
+                kinds = None if target_tab == "all" else [target_tab]
                 page = self.client.fetch_notifications(kinds=kinds)
                 self.notify_page = page
                 self.unread_notifications = page.unread
-                self.notify_sel = 0
-                self.notify_scroll = 0
-                self._push_view("notify")
                 self.set_status(f"通知中心：未读 {page.unread} 条 / 共 {page.total} 条", "ok")
         except SBError as exc:
             self.set_status(f"加载通知/私信失败: {exc}", "err")
+            return
+        self.notify_tab = target_tab
+        self.notify_sel = 0
+        self.notify_scroll = 0
+        self._last_click_notify = (-1, 0.0)
+        self._push_view("notify")
 
     def open_dm(self, token_or_uid: str) -> None:
         tok = token_or_uid.strip()
@@ -1546,9 +1555,9 @@ class SBApp:
             if arg.isdigit() and 1 <= int(arg) <= len(self.topics) and int(arg) < 1000:
                 self.open_topic(self.topics[int(arg) - 1].topic_id)
                 return
-            tid, rno = extract_topic_id(arg)
+            tid, rno, rid = extract_topic_target(arg)
             if tid:
-                self.open_topic(tid, reply_no=rno)
+                self.open_topic(tid, reply_no=rno, reply_id=rid)
             else:
                 self.set_status(f"无法识别帖子目标: {arg}", "warn")
             return
@@ -2045,10 +2054,11 @@ class SBApp:
             lit_s = f" {t.yellow}💡{r.light_count}{RESET}" if r.light_count > 0 else ""
             dev_s = f" {t.muted}来自 {r.device}{RESET}" if r.device else ""
             bdg = f" {t.yellow}{BOLD}{badge}{RESET}" if badge else ""
+            marker = f" {t.yellow}▸{RESET}" if r.no == self.post_focus_reply_no else "  "
             ts = format_relative_time(r.created_ts, r.created_at[:16])
             _add(
                 RenderedLine(
-                    f"  {t.magenta}{BOLD}#{r.no}{RESET}{bdg} {t.green}{BOLD}{r.author.username}{RESET}{uid_s}{lv_s}{op_s} "
+                    f"{marker}{t.magenta}{BOLD}#{r.no}{RESET}{bdg} {t.green}{BOLD}{r.author.username}{RESET}{uid_s}{lv_s}{op_s} "
                     f"{t.muted}{ts}{RESET}{lit_s}{dev_s}"
                 ),
                 ("select_floor", (r.no, r.author.username)),
@@ -2061,8 +2071,12 @@ class SBApp:
                     s_op = f" {t.magenta}[楼主]{RESET}" if sr.is_op else ""
                     s_lit = f" {t.yellow}💡{sr.light_count}{RESET}" if sr.light_count else ""
                     s_body = " ".join((sr.body_md or "").splitlines()).strip()
-                    line = f"      {t.divider}│{RESET} {t.magenta}#{sr.no}{RESET} {t.green}{sr.author.username}{RESET}{s_uid}{s_op}{to_s}: {s_body}{s_lit}"
-                    _add(RenderedLine(line), ("select_floor", (sr.no, sr.author.username)))
+                    target = sr.no == self.post_focus_reply_no
+                    marker = f"{t.yellow}▸{RESET}" if target else f"{t.divider}│{RESET}"
+                    line = f"      {marker} {t.magenta}#{sr.no}{RESET} {t.green}{sr.author.username}{RESET}{s_uid}{s_op}{to_s}"
+                    _add(RenderedLine(f"{line}{s_lit}" if target else f"{line}: {s_body}{s_lit}"), ("select_floor", (sr.no, sr.author.username)))
+                    if target:
+                        _add_md_lines(render_markdown_lines(sr.body_md or "", max(30, width - 2), palette=pal, indent="        ", images=sr.images), 8)
                 if r.box.total > len(r.box.replies):
                     more = r.box.total - len(r.box.replies)
                     _add(

@@ -453,7 +453,7 @@ class SBClient:
         data = self._api_request(f"/topics/{int(topic_id)}/", params=params)
         detail = parse_topic_detail(data, base_url=self.base_url)
         if detail.locked and self.config.has_cookie_auth():
-            return self._call_web(self._web.fetch_locked_topic, topic_id)
+            return self._call_web(self._web.fetch_locked_topic, topic_id, reply=reply, reply_id=reply_id)
         return detail
 
     def fetch_floor_box(

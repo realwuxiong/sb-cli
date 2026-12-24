@@ -52,6 +52,7 @@ from sb_cli.web import (
 )
 from sb_cli.parsers import (
     extract_topic_id,
+    extract_topic_target,
     html_to_markdown,
     normalize_forum,
     normalize_kind,
@@ -510,6 +511,90 @@ class TestTUIAndCLIHelpers(unittest.TestCase):
 
 
 class TestCookieWebMode(unittest.TestCase):
+    def test_notification_targets_and_identity_survive_reordering(self) -> None:
+        from sb_cli.web import parse_web_notifications_html
+
+        first = (
+            '<li class="post-item notification-item notification-unread">'
+            '<span class="notification-kind">提及</span>'
+            '<a href="/t/123/?view=tree&amp;reply_id=876#reply-19">目标帖子</a>'
+            '<time datetime="2026-12-24T01:00:00Z"></time>'
+        )
+        second = (
+            '<li class="post-item notification-item">'
+            '<span class="notification-kind">回复</span>'
+            '<a href="/t/456/#post-987">另一个帖子</a>'
+        )
+        item = parse_web_notifications_html(first).notifications[0]
+        older, reordered = parse_web_notifications_html(second + first).notifications
+        self.assertEqual(item.id, reordered.id)
+        self.assertNotEqual(item.id, older.id)
+        self.assertEqual((item.topic_id, item.reply_no, item.reply_id), (123, 19, 876))
+        self.assertEqual((older.topic_id, older.reply_no, older.reply_id), (456, None, 987))
+        self.assertFalse(item.read)
+        self.assertTrue(older.read)
+        self.assertIn("&reply_id=876", item.topic_url)
+        self.assertEqual(extract_topic_target("/t/123?reply_id=876"), (123, None, 876))
+
+        api_page = parse_notifications({
+            "notifications": [{"id": 1, "kind": "mention", "topic": {"url": "/t/123/?reply_id=876"}}],
+        })
+        self.assertEqual((api_page.notifications[0].topic_id, api_page.notifications[0].reply_id), (123, 876))
+
+    def test_locked_topic_keeps_notification_reply_id(self) -> None:
+        client = SBClient(Config(cookie="__Host-bbs_session=test"), persist_tokens=False)
+        html = """
+        <li class="post-item post-entry" id="post-100" data-reply-no="0">
+        <li class="post-item post-entry post-highlight" id="post-876" data-reply-no="19">
+        <div class="post-content">匹配的回复</div><div class="post-actions"></div>
+        """
+        url = "https://sb.sb/t/123/?reply_id=876"
+        with mock.patch.object(client, "_api_request", return_value={"id": 123, "locked": True}), mock.patch.object(
+            client._web, "_request", return_value=(200, url, None, html),
+        ) as request:
+            detail = client.fetch_topic(123, reply_id=876)
+        request.assert_called_once_with("/t/123/?reply_id=876")
+        reply = detail.find_reply(reply_id=876)
+        self.assertIsNotNone(reply)
+        self.assertEqual(reply.no, 19)
+
+    def test_enter_on_mention_focuses_nested_reply_under_op_filter(self) -> None:
+        from sb_cli.parsers import FloorBox, NotificationItem, NotificationPage, ReplyItem, TopicDetail
+
+        app = SBApp(cfg=Config(image_protocol="none"))
+        app.view = "notify"
+        app.post_only_op = True
+        app.notify_page = NotificationPage(notifications=[
+            NotificationItem(1, "mention", "提及", "", topic_id=123, reply_id=876),
+        ])
+        target = ReplyItem(id=876, no=19, body_md="这是被提及的回复。\n\n这一段也要显示。")
+        detail = TopicDetail(
+            topic_id=123, title="测试", body_md="\n\n".join(["主题正文"] * 30),
+            replies=[ReplyItem(id=789, no=15, box=FloorBox(replies=[target], total=1))],
+        )
+        with mock.patch.object(app.client, "fetch_topic", return_value=detail) as fetch:
+            app._handle_event("key", "ENTER")
+        self.assertEqual(fetch.call_args.kwargs["reply_id"], 876)
+        body = "\n".join(app._render_body_lines(90, 18))
+        self.assertGreater(app.post_scroll, 0)
+        self.assertIn("▸", body)
+        self.assertIn("这一段也要显示", body)
+        self.assertIn("定位 #19", app.status_msg)
+        app._go_back()
+        self.assertEqual(app.view, "notify")
+
+    def test_failed_notification_tab_preserves_selection(self) -> None:
+        from sb_cli.client import SBError
+
+        app = SBApp(cfg=Config())
+        app.view = "notify"
+        app.notify_sel = 3
+        with mock.patch.object(app.client, "fetch_conversations", side_effect=SBError("offline")):
+            app.open_notifications("dm")
+        self.assertEqual(app.notify_tab, "all")
+        self.assertEqual(app.notify_sel, 3)
+        self.assertEqual(app.status_level, "err")
+
     def test_extract_curl_and_merge_cookies(self) -> None:
         curl_cmd = (
             "curl 'https://sb.sb/' \\\n"

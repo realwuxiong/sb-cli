@@ -270,30 +270,38 @@ def abs_url(path_or_url: str, base_url: str = "https://sb.sb") -> str:
 
 
 def extract_topic_id(target: str) -> tuple[int | None, int | None]:
-    """Extract (topic_id, reply_no) from a topic ID, '#floor', or sb.sb URL."""
-    raw = (target or "").strip()
-    if not raw:
-        return None, None
+    """Extract the topic ID and floor number without a reply ID."""
+    topic_id, reply_no, _ = extract_topic_target(target)
+    return topic_id, reply_no
+
+
+def extract_topic_target(target: str) -> tuple[int | None, int | None, int | None]:
+    """Extract the topic ID, floor number, and reply ID from a topic target."""
+    raw = html_mod.unescape((target or "").strip())
     # e.g. 30606#5 or 30606
-    m_hash = re.match(r"^(\d+)(?:#(\d+))?$", raw)
+    m_hash = re.fullmatch(r"(\d+)(?:#(\d+))?", raw)
     if m_hash:
-        tid = int(m_hash.group(1))
-        rno = int(m_hash.group(2)) if m_hash.group(2) else None
-        return tid, rno
-    # URL patterns: /t/30606/, /t/30606-slug/, ?reply=5, #reply-5
-    m_url = re.search(r"/t/(\d+)(?:[-/]|$)", raw)
-    if m_url:
-        tid = int(m_url.group(1))
-        rno: int | None = None
-        m_q = re.search(r"[?&]reply=(\d+)", raw)
-        if m_q:
-            rno = int(m_q.group(1))
-        else:
-            m_f = re.search(r"#(?:reply-)?(\d+)$", raw)
-            if m_f:
-                rno = int(m_f.group(1))
-        return tid, rno
-    return None, None
+        return int(m_hash[1]), int(m_hash[2]) if m_hash[2] else None, None
+    try:
+        url = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return None, None, None
+    topic = re.match(r"/?t/(\d+)(?=[-/]|$)", url.path)
+    if not topic:
+        return None, None, None
+
+    query = urllib.parse.parse_qs(url.query)
+    floor = query.get("reply", [""])[0]
+    reply = query.get("reply_id", [""])[0]
+    floor_fragment = re.fullmatch(r"(?:reply-)?(\d+)", url.fragment)
+    reply_fragment = re.fullmatch(r"post-(\d+)", url.fragment)
+    no = int(floor_fragment[1]) if floor_fragment else None
+    reply_id = int(reply_fragment[1]) if reply_fragment else None
+    if re.fullmatch(r"[0-9]+", floor):
+        no = int(floor)
+    if re.fullmatch(r"[0-9]+", reply):
+        reply_id = int(reply)
+    return int(topic[1]), no, reply_id
 
 
 def is_sticker_image(url: str, alt: str = "") -> bool:
@@ -574,6 +582,16 @@ class TopicDetail:
     focus_no: int | None = None
     focus_root: int | None = None
     source: str = "api"
+
+    def find_reply(self, *, reply_no: int | None = None, reply_id: int | None = None) -> ReplyItem | None:
+        if reply_no is None and reply_id is None:
+            return None
+        for floor in [*self.replies, *self.pinned_replies, *self.top_lit]:
+            for reply in [floor, *(floor.box.replies if floor.box else [])]:
+                matches = reply.id == reply_id if reply_id is not None else reply.no == reply_no
+                if matches:
+                    return reply
+        return None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1448,6 +1466,8 @@ def parse_notifications(data: dict[str, Any], *, base_url: str = "https://sb.sb"
             continue
         kind = str(raw.get("kind") or "system")
         topic = raw.get("topic") if isinstance(raw.get("topic"), dict) else {}
+        topic_url = abs_url(html_mod.unescape(str(topic.get("url") or "")), base_url)
+        url_topic_id, url_reply_no, url_reply_id = extract_topic_target(topic_url)
         content = str(raw.get("content") or "")
         content_html = str(raw.get("content_html") or "")
         content_md = content.strip()
@@ -1466,11 +1486,11 @@ def parse_notifications(data: dict[str, Any], *, base_url: str = "https://sb.sb"
                 read=bool(raw.get("read", False)),
                 created_at=created_at,
                 created_ts=parse_iso_timestamp(created_at),
-                topic_id=int(topic["id"]) if topic.get("id") is not None else None,
+                topic_id=int(topic["id"]) if topic.get("id") is not None else url_topic_id,
                 topic_title=str(topic.get("title") or ""),
-                topic_url=abs_url(str(topic.get("url") or ""), base_url) if topic.get("url") else "",
-                reply_id=int(topic["reply_id"]) if topic.get("reply_id") is not None else None,
-                reply_no=int(topic["reply_no"]) if topic.get("reply_no") is not None else None,
+                topic_url=topic_url,
+                reply_id=int(topic["reply_id"]) if topic.get("reply_id") is not None else url_reply_id,
+                reply_no=int(topic["reply_no"]) if topic.get("reply_no") is not None else url_reply_no,
             )
         )
     by_kind = {
