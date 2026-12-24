@@ -857,6 +857,25 @@ class TestCookieWebMode(unittest.TestCase):
         self.assertEqual(me3.unread_notifications, 3)
         self.assertEqual(me3.unread_messages, 0)
 
+    def test_tui_header_hides_version_and_version_command_shows_it(self) -> None:
+        from sb_cli import __version__
+
+        app = SBApp(cfg=Config(image_protocol="none"))
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf), mock.patch(
+            "shutil.get_terminal_size", return_value=os.terminal_size((100, 24))
+        ):
+            app.render()
+        rendered = buf.getvalue()
+        self.assertIn("烧饼论坛 sb.sb", rendered)
+        self.assertNotIn(f"v{__version__}", rendered)
+
+        app._execute_slash("/version")
+        self.assertIn(f"sb-cli v{__version__}", app.status_msg)
+        app.status_msg = ""
+        app._execute_slash("/v")
+        self.assertIn(f"sb-cli v{__version__}", app.status_msg)
+
     def test_tui_status_view_single_back_and_clean_prompt(self) -> None:
         from sb_cli.client import LoginStatus
         from sb_cli.parsers import CheckinStatus, MeProfile, PointEntry, PointsPage, UserProfile

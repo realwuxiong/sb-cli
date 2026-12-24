@@ -293,6 +293,7 @@ SLASH_COMMANDS: tuple[SlashCommand, ...] = (
     SlashCommand("/logout", "/logout", "登出并清除本地 Cookie 与令牌"),
     SlashCommand("/status", "/status", "查看个人账号详情、升级进度、钱包与今日成长值"),
     SlashCommand("/theme", "/theme [light|dark|auto]", "切换白底 / 黑底 / 自动主题"),
+    SlashCommand("/version", "/version", "查看当前 sb-cli 版本（同 /v）"),
     SlashCommand("/update", "/update [now]", "检查版本更新（now 立即更新）"),
     SlashCommand("/back", "/back", "返回上一级页面"),
     SlashCommand("/home", "/home", "返回首页全部列表"),
@@ -1816,6 +1817,16 @@ class SBApp:
             self._apply_theme(m)
             self.set_status(f"主题已切换为: {m}", "ok")
             return
+        if cmd in ("/version", "/v"):
+            with self._bg_lock:
+                u_inf = self.update_info
+            extra = ""
+            if u_inf and u_inf.has_update and u_inf.latest_version:
+                extra = f"（有新版本 v{u_inf.latest_version}，输入 /update now 更新）"
+            elif u_inf and u_inf.latest_version:
+                extra = "（已是最新）"
+            self.set_status(f"sb-cli v{__version__}{extra}", "ok")
+            return
         if cmd == "/update":
             if arg.lower() in ("now", "apply", "yes"):
                 try:
@@ -2151,9 +2162,9 @@ class SBApp:
         elif self.view == "list" and self.special_mode == "search":
             left_plain = f" ‹ 返回 │ 搜索：{truncate_display(self.search_keyword, 16)} "
         elif self.view != "list":
-            left_plain = f" ‹ 返回 │ 🫓 烧饼论坛 sb.sb v{__version__} "
+            left_plain = " ‹ 返回 │ 🫓 烧饼论坛 sb.sb "
         else:
-            left_plain = f" 🫓 烧饼论坛 sb.sb v{__version__} "
+            left_plain = " 🫓 烧饼论坛 sb.sb "
 
         with self._bg_lock:
             st = self.login_status
