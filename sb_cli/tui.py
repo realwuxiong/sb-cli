@@ -622,6 +622,8 @@ class SBApp:
         self.post_page_idx: int = 0
         self.post_tab_floor_idx: int = -1
         self._post_lines_cache: list[RenderedLine] = []
+        self._pending_post_scroll_bottom: bool = False
+        self._pending_post_scroll_floor: int | None = None
 
         # Floor box overlay state
         self.current_floor_no: int = 0
@@ -892,6 +894,7 @@ class SBApp:
         reply_no: int | None = None,
         reply_id: int | None = None,
         reset_pages: bool = True,
+        scroll_to_bottom: bool = False,
     ) -> None:
         if reset_pages:
             self.post_cursor_stack = [""]
@@ -906,11 +909,29 @@ class SBApp:
                 reply_id=reply_id,
                 cursor=cur,
             )
+            # When jumping to bottom after posting a reply without an explicit reply_no/reply_id,
+            # walk forward to the last page so the newly posted reply is visible.
+            if scroll_to_bottom and reply_no is None and reply_id is None and not detail.reply_order_desc:
+                hops = 0
+                while detail.next_cursor and hops < 12:
+                    next_cur = detail.next_cursor
+                    if self.post_page_idx + 1 >= len(self.post_cursor_stack):
+                        self.post_cursor_stack.append(next_cur)
+                    self.post_page_idx += 1
+                    detail = self.client.fetch_topic(
+                        topic_id,
+                        layout=self.post_layout,
+                        order=self.post_order,
+                        cursor=next_cur,
+                    )
+                    hops += 1
         except SBError as exc:
             self.set_status(f"打开主题 #{topic_id} 失败: {exc}", "err")
             return
         self.current_topic = detail
         self.post_scroll = 0
+        self._pending_post_scroll_bottom = scroll_to_bottom
+        self._pending_post_scroll_floor = reply_no or detail.focus_no
         self.post_tab_floor_idx = -1
         self._push_view("post")
         self._prefetch_post_inline_images(detail)
@@ -1326,10 +1347,40 @@ class SBApp:
     def _submit_reply(self, body: str) -> None:
         if not self.current_topic:
             return
+        tid = self.current_topic.topic_id
         try:
-            res = self.client.post_reply(self.current_topic.topic_id, body)
+            res = self.client.post_reply(tid, body)
+            new_no: int | None = None
+            new_rid: int | None = None
+            if isinstance(res.data, dict):
+                if res.data.get("no") is not None:
+                    try:
+                        new_no = int(res.data["no"])
+                    except (TypeError, ValueError):
+                        pass
+                if res.data.get("id") is not None:
+                    try:
+                        new_rid = int(res.data["id"])
+                    except (TypeError, ValueError):
+                        pass
+                redir = str(res.data.get("url") or res.data.get("redirect") or "")
+                if redir:
+                    if new_rid is None:
+                        m_rid = re.search(r"(?:[?&]reply_id=|#post-)(\d+)", redir)
+                        if m_rid:
+                            new_rid = int(m_rid.group(1))
+                    if new_no is None:
+                        m_rno = re.search(r"[?&]reply=(\d+)", redir)
+                        if m_rno:
+                            new_no = int(m_rno.group(1))
+            self.open_topic(
+                tid,
+                reply_no=new_no,
+                reply_id=new_rid,
+                reset_pages=False,
+                scroll_to_bottom=True,
+            )
             self.set_status(res.message, "ok")
-            self.open_topic(self.current_topic.topic_id, reset_pages=False)
         except PostingNoticeRequiredError as exc:
             self.set_status(f"{exc} 请先运行 `sb reply` 或在网页端完成 30 秒首次发帖确认。", "warn")
         except SBError as exc:
@@ -1902,14 +1953,11 @@ class SBApp:
         # Use explicit 1-based cursor positioning per row + disable autowrap during frame draw
         frame: list[str] = []
 
-        # Row 1: Top bar (clickable brand/back, login/points, notifications, DM)
-        left_tag = " [← 返回] " if self.view != "list" else ""
-        brand = (
-            f"{t.yellow}{BOLD}{left_tag}{RESET}"
-            f"{t.accent}{BOLD} 🫓 烧饼论坛 sb.sb {RESET}{t.muted}v{__version__}{RESET}"
-        )
-        brand_w = visible_width(brand)
-        self._click_regions.append(_ClickRegion(1, 1, max(1, brand_w), "header_back"))
+        # Row 1: Top bordered header bar (NodeSeek-CLI style: ╭ brand ──── badges ╮)
+        if self.view != "list":
+            left_plain = f" ‹ 返回 │ 🫓 烧饼论坛 sb.sb v{__version__} "
+        else:
+            left_plain = f" 🫓 烧饼论坛 sb.sb v{__version__} "
 
         with self._bg_lock:
             st = self.login_status
@@ -1932,14 +1980,28 @@ class SBApp:
         else:
             right_items.append((f"{t.yellow}[点击登录 /login]{RESET}", "cmd", "/login"))
 
-        right_str = "  ".join(p[0] for p in right_items) + " "
-        gap = max(1, cols - brand_w - visible_width(right_str))
-        frame.append(f"{brand}{' ' * gap}{right_str}")
-        r_col = brand_w + gap + 1
+        sep_str = f" {t.divider}│{RESET} "
+        right_str = sep_str.join(p[0] for p in right_items)
+        right_w = visible_width(right_str)
+        inner_w = max(10, cols - 2)
+        max_left_w = max(12, inner_w - right_w - 4)
+        if display_width(left_plain) > max_left_w:
+            left_plain = truncate_display(left_plain, max_left_w)
+        left_w = display_width(left_plain)
+        dash_len = max(1, inner_w - left_w - right_w - 2)
+
+        top_bar = (
+            f"{t.accent}╭{BOLD}{left_plain}{RESET}"
+            f"{t.accent}{'─' * dash_len} "
+            f"{right_str}{t.accent} ╮{RESET}"
+        )
+        frame.append(top_bar)
+        self._click_regions.append(_ClickRegion(1, 1, 1 + left_w, "header_back"))
+        r_col = 1 + left_w + dash_len + 2
         for styled_txt, act, pld in right_items:
             w_item = visible_width(styled_txt)
             self._click_regions.append(_ClickRegion(1, r_col, r_col + max(1, w_item) - 1, act, pld))
-            r_col += w_item + 2
+            r_col += w_item + 3
 
         # Row 2: Clickable Tab bar (list view) or Clickable Action Toolbar (other views)
         if self.view == "list":
@@ -2147,6 +2209,20 @@ class SBApp:
             all_lines = self._build_post_rendered_lines(cols)
             self._post_lines_cache = all_lines
             max_scroll = max(0, len(all_lines) - height)
+            if self._pending_post_scroll_floor is not None:
+                target_fl = self._pending_post_scroll_floor
+                self._pending_post_scroll_floor = None
+                found_idx: int | None = None
+                for li, act_e in enumerate(self._post_line_actions):
+                    if act_e and act_e[0] == "select_floor" and int(act_e[1][0]) == target_fl:
+                        found_idx = li
+                        break
+                if found_idx is not None:
+                    self.post_scroll = max(0, min(max_scroll, found_idx - max(0, height // 3)))
+                    self._pending_post_scroll_bottom = False
+            if self._pending_post_scroll_bottom:
+                self._pending_post_scroll_bottom = False
+                self.post_scroll = max_scroll
             self.post_scroll = max(0, min(self.post_scroll, max_scroll))
             visible = all_lines[self.post_scroll : self.post_scroll + height]
             for offset in range(len(visible)):

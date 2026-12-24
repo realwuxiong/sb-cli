@@ -331,8 +331,37 @@ class TestTUIAndCLIHelpers(unittest.TestCase):
         self.assertNotIn("\n", out)
         self.assertIn("\x1b[1;1H", out)
         self.assertIn("\x1b[24;1H", out)
+        self.assertIn("╭", out)
+        self.assertIn("╮", out)
         self.assertIn("\x1b[?7l", out)
         self.assertIn("\x1b[?7h", out)
+
+    def test_tui_submit_reply_scrolls_to_new_reply_at_bottom(self) -> None:
+        from sb_cli.client import ActionResult
+        from sb_cli.parsers import ReplyItem, TopicDetail, UserBrief
+
+        app = SBApp(cfg=Config())
+        replies = [
+            ReplyItem(id=100 + i, no=i, author=UserBrief(uid=i, username=f"u{i}"), body_md=f"回复内容 {i}")
+            for i in range(1, 25)
+        ]
+        detail = TopicDetail(topic_id=999, title="长帖测试", body_md="主楼", replies=replies, reply_count=24)
+        app.current_topic = detail
+        app.view = "post"
+        with mock.patch.object(
+            app.client,
+            "post_reply",
+            return_value=ActionResult(ok=True, message="回复成功", data={"url": "/t/999/?reply=24"}),
+        ), mock.patch.object(app.client, "fetch_topic", return_value=detail) as m_fetch:
+            app._submit_reply("我刚发的新回复")
+            m_fetch.assert_called_once()
+            self.assertEqual(m_fetch.call_args.kwargs.get("reply"), 24)
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf), mock.patch(
+                "shutil.get_terminal_size", return_value=os.terminal_size((100, 20))
+            ):
+                app.render()
+            self.assertGreater(app.post_scroll, 0)
 
     def test_terminal_input_handles_split_and_concatenated_sgr_mouse(self) -> None:
         ti = _TerminalInput(-1)
