@@ -836,11 +836,23 @@ class SBApp:
             else:
                 self.set_status(st.message or "访客模式", "warn")
 
-    def load_topic_list(self, *, reset_pages: bool = True) -> None:
+    def load_topic_list(self, *, reset_pages: bool = True, refresh: bool = False) -> None:
         if reset_pages:
             self.list_cursor_stack = [""]
             self.list_page_idx = 0
         cur = self.list_cursor_stack[self.list_page_idx]
+        if refresh and self._orig_termios is not None:
+            if self.special_mode == "following":
+                ref_lbl = "关注动态"
+            elif self.special_mode == "bookmarked":
+                ref_lbl = "我的收藏"
+            elif self.special_mode == "search" and self.search_keyword:
+                ref_lbl = f"搜索「{self.search_keyword}」"
+            else:
+                ref_lbl = kind_label(self.kind_filter) if self.kind_filter else (forum_short(self.forum_filter) if self.forum_filter else "全部")
+            self.set_status(f"正在刷新 {ref_lbl}...", "info")
+            self.render()
+        now_ts = time.strftime("%H:%M:%S")
         try:
             if self.special_mode == "search" and self.search_keyword:
                 try:
@@ -849,7 +861,9 @@ class SBApp:
                         self.topics = page.topics
                         self.list_next_cursor = page.next_cursor
                         self.list_source = "search"
-                        self.set_status(f"搜索「{self.search_keyword}」：本页 {len(self.topics)} 条", "ok")
+                        prefix = "已刷新 " if refresh else ""
+                        tail = f" {now_ts}" if refresh else ""
+                        self.set_status(f"{prefix}搜索「{self.search_keyword}」：本页 {len(self.topics)} 条{tail}", "ok")
                     else:
                         self.topics = []
                         self.list_next_cursor = ""
@@ -866,13 +880,17 @@ class SBApp:
                 self.topics = page.topics
                 self.list_next_cursor = page.next_cursor
                 self.list_source = "following"
-                self.set_status(f"已加载关注动态（第 {self.list_page_idx + 1} 页，{len(self.topics)} 条）", "ok")
+                verb = "已刷新" if refresh else "已加载"
+                tail = f" {now_ts}" if refresh else ""
+                self.set_status(f"{verb}关注动态（第 {self.list_page_idx + 1} 页，{len(self.topics)} 条）{tail}", "ok")
             elif self.special_mode == "bookmarked":
                 page = self.client.fetch_topics(bookmarked=True, cursor=cur)
                 self.topics = page.topics
                 self.list_next_cursor = page.next_cursor
                 self.list_source = "bookmarked"
-                self.set_status(f"已加载我的收藏（第 {self.list_page_idx + 1} 页，{len(self.topics)} 条）", "ok")
+                verb = "已刷新" if refresh else "已加载"
+                tail = f" {now_ts}" if refresh else ""
+                self.set_status(f"{verb}我的收藏（第 {self.list_page_idx + 1} 页，{len(self.topics)} 条）{tail}", "ok")
             else:
                 page = self.client.fetch_topics(
                     forum=self.forum_filter,
@@ -884,7 +902,10 @@ class SBApp:
                 self.list_next_cursor = page.next_cursor
                 self.list_source = "api"
                 label = kind_label(self.kind_filter) if self.kind_filter else (forum_short(self.forum_filter) if self.forum_filter else "全部")
-                self.set_status(f"{label} · {sort_label(self.sort_by)} · 第 {self.list_page_idx + 1} 页（{len(self.topics)} 帖）", "info")
+                if refresh:
+                    self.set_status(f"已刷新 {label} · {sort_label(self.sort_by)} · 第 {self.list_page_idx + 1} 页（{len(self.topics)} 帖） {now_ts}", "ok")
+                else:
+                    self.set_status(f"{label} · {sort_label(self.sort_by)} · 第 {self.list_page_idx + 1} 页（{len(self.topics)} 帖）", "info")
         except SBError as exc:
             # Fallback to RSS when public API fails on home/forum
             if not self.special_mode and not self.kind_filter and not cur:
@@ -1513,7 +1534,7 @@ class SBApp:
             return
         if cmd == "/refresh":
             if self.view == "list":
-                self.load_topic_list(reset_pages=False)
+                self.load_topic_list(reset_pages=False, refresh=True)
             elif self.view == "post" and self.current_topic:
                 self.open_topic(self.current_topic.topic_id, reset_pages=False)
             elif self.view == "notify":
@@ -1967,7 +1988,9 @@ class SBApp:
         self.set_status("当前视图不支持 /page 翻页（首页列表和帖子详情页可用）。", "warn")
 
     def _select_tab(self, idx: int) -> None:
-        self.tab_idx = idx % len(TUI_TABS)
+        target_idx = idx % len(TUI_TABS)
+        is_refresh = (target_idx == self.tab_idx) and not self.special_mode
+        self.tab_idx = target_idx
         tab = TUI_TABS[self.tab_idx]
         self.special_mode = ""
         self.search_keyword = ""
@@ -1980,7 +2003,7 @@ class SBApp:
         else:
             self.forum_filter = ""
             self.kind_filter = ""
-        self.load_topic_list(reset_pages=True)
+        self.load_topic_list(reset_pages=True, refresh=is_refresh)
 
     # ── Rendering ────────────────────────────────────────────────
 
@@ -3380,7 +3403,7 @@ class SBApp:
                     if self.view != "list" or self.special_mode:
                         self._go_back()
                     else:
-                        self.load_topic_list(reset_pages=False)
+                        self.load_topic_list(reset_pages=False, refresh=True)
                 elif act == "cmd":
                     self._execute_slash(str(pld))
                 elif act == "tab":
@@ -3465,6 +3488,7 @@ class SBApp:
                 termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, self._orig_termios)
             except termios.error:
                 pass
+            self._orig_termios = None
 
     def _probe_osc11(self, term_in: _TerminalInput) -> None:
         probes: list[str] = []

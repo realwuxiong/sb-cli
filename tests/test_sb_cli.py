@@ -876,6 +876,33 @@ class TestCookieWebMode(unittest.TestCase):
         app._execute_slash("/v")
         self.assertIn(f"sb-cli v{__version__}", app.status_msg)
 
+    def test_tui_reclicking_active_tab_refreshes_with_status_hint(self) -> None:
+        from sb_cli.parsers import TopicListPage, TopicSummary, UserBrief
+
+        app = SBApp(cfg=Config(image_protocol="none"))
+        page = TopicListPage(
+            topics=[
+                TopicSummary(topic_id=1, title="测试帖", forum_slug="general", forum_name="综合", author=UserBrief(uid=1, username="u1")),
+            ],
+            next_cursor="",
+        )
+        with mock.patch.object(app.client, "fetch_topics", return_value=page) as m_fetch:
+            # Re-clicking currently active tab 0 (全部) triggers refresh with ok hint
+            app._select_tab(0)
+            self.assertEqual(app.status_level, "ok")
+            self.assertIn("已刷新 全部", app.status_msg)
+
+            # Switching to another tab (e.g. tab 1) is a normal switch, not a refresh
+            app._select_tab(1)
+            self.assertEqual(app.status_level, "info")
+            self.assertNotIn("已刷新", app.status_msg)
+
+            # Clicking tab 1 again triggers refresh with ok hint
+            app._select_tab(1)
+            self.assertEqual(app.status_level, "ok")
+            self.assertIn("已刷新", app.status_msg)
+            self.assertEqual(m_fetch.call_count, 3)
+
     def test_tui_status_view_single_back_and_clean_prompt(self) -> None:
         from sb_cli.client import LoginStatus
         from sb_cli.parsers import CheckinStatus, MeProfile, PointEntry, PointsPage, UserProfile
