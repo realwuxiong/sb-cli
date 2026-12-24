@@ -774,6 +774,47 @@ class TestCookieWebMode(unittest.TestCase):
         self.assertEqual(page.daily_growth_items[1]["pct"], 100)
         self.assertEqual(len(page.entries), 1)
 
+    def test_web_create_topic_parses_unclosed_option_tags_and_matches_forum(self) -> None:
+        from sb_cli.web import WebSessionError, extract_forms_from_html
+
+        html = (
+            '<form method="POST" action="/t/new/">'
+            '<input type="hidden" name="_csrf" value="tok123">'
+            '<select name="forum_id">'
+            '<option value="1" selected>综合'
+            '<option value="2">AI'
+            '<option value="15">水区'
+            '<option value="10">投资'
+            '</select>'
+            '<input name="title" value="">'
+            '<textarea name="body"></textarea>'
+            '</form>'
+        )
+        forms = extract_forms_from_html(html)
+        self.assertEqual(len(forms), 1)
+        self.assertEqual(
+            forms[0].selects["forum_id"],
+            [("1", "综合"), ("2", "AI"), ("15", "水区"), ("10", "投资")],
+        )
+
+        web = SBClient(Config(cookie="__Host-bbs_session=test"), persist_tokens=False)._web
+        submitted: list[dict[str, str]] = []
+
+        def fake_submit(form, *, overrides, page_url, ajax=True):
+            submitted.append(dict(overrides))
+            return 200, "https://sb.sb/t/30865/", {"ok": True, "redirect": "/t/30865/", "message": "发帖成功"}, ""
+
+        with mock.patch.object(web, "_request", return_value=(200, "https://sb.sb/t/new/?forum=off-topic", {}, html)), mock.patch.object(
+            web, "_submit_form", side_effect=fake_submit
+        ):
+            res = web.create_topic(forum="off-topic", title="测试标题", body_text="测试正文")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["id"], 30865)
+            self.assertEqual(submitted[-1]["forum_id"], "15")
+
+            with self.assertRaises(WebSessionError):
+                web.create_topic(forum="games", title="测试标题", body_text="测试正文")
+
     def test_tui_status_view_single_back_and_clean_prompt(self) -> None:
         from sb_cli.client import LoginStatus
         from sb_cli.parsers import CheckinStatus, MeProfile, PointEntry, PointsPage, UserProfile

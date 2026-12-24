@@ -85,6 +85,14 @@ class _FormExtractor(HTMLParser):
         self._cur_ta_txt: list[str] = []
         self._text_parts: list[str] = []
 
+    def _flush_option(self) -> None:
+        if self._cur is not None and self._cur_select is not None and self._cur_opt_val is not None:
+            lbl = " ".join("".join(self._cur_opt_txt).split())
+            val = self._cur_opt_val if self._cur_opt_val != "" else lbl
+            self._cur.selects[self._cur_select].append((val, lbl))
+        self._cur_opt_val = None
+        self._cur_opt_txt = []
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
         amap = {k.lower(): (v or "") for k, v in attrs}
@@ -123,10 +131,13 @@ class _FormExtractor(HTMLParser):
                 self._cur_select = name
                 self._cur.selects.setdefault(name, [])
         elif t == "option" and self._cur_select is not None:
+            self._flush_option()
             self._cur_opt_val = amap.get("value", "")
             self._cur_opt_txt = []
             if "selected" in amap:
                 self._cur.fields[self._cur_select] = self._cur_opt_val
+        elif t == "optgroup" and self._cur_select is not None:
+            self._flush_option()
         elif t == "button":
             self._cur_btn = (amap.get("name", ""), amap.get("value", ""))
             self._cur_btn_txt = []
@@ -140,12 +151,11 @@ class _FormExtractor(HTMLParser):
             self._cur_textarea = None
             self._cur_ta_txt = []
         elif t == "option" and self._cur_select is not None and self._cur_opt_val is not None:
-            lbl = " ".join("".join(self._cur_opt_txt).split())
-            val = self._cur_opt_val if self._cur_opt_val != "" else lbl
-            self._cur.selects[self._cur_select].append((val, lbl))
-            self._cur_opt_val = None
-            self._cur_opt_txt = []
+            self._flush_option()
+        elif t == "optgroup" and self._cur_select is not None:
+            self._flush_option()
         elif t == "select":
+            self._flush_option()
             self._cur_select = None
         elif t == "button" and self._cur_btn is not None:
             lbl = " ".join("".join(self._cur_btn_txt).split())
@@ -1035,12 +1045,16 @@ class SBWebSession:
         overrides: dict[str, str] = {"title": title.strip(), "body": body_text.strip()}
         # Match forum selector option if present
         target_label = forum_short(slug)
+        matched_forum = False
         for sel_name, opts in new_form.selects.items():
             if "forum" in sel_name.lower() or "node" in sel_name.lower() or "board" in sel_name.lower():
                 for val, lbl in opts:
                     if val.lower() == slug.lower() or lbl == target_label or target_label in lbl:
                         overrides[sel_name] = val
+                        matched_forum = True
                         break
+        if slug and not matched_forum:
+            raise WebSessionError(f"未在发帖表单中匹配到目标版块「{target_label} ({slug})」，已取消发帖以避免发错版块。")
         st, final_url2, jdata, _ = self._submit_form(new_form, overrides=overrides, page_url=page_path, ajax=True)
         if jdata is not None:
             if jdata.get("ok"):
