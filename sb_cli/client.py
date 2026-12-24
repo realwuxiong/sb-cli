@@ -774,10 +774,13 @@ class SBClient:
             data=data,
         )
 
-    def light_reply(self, reply_id: int, action: str = "light") -> ActionResult:
+    def light_reply(self, reply_id: int, action: str = "light", *, topic_id: int | None = None) -> ActionResult:
         act = action.strip().lower()
         if act not in ("light", "unlight"):
             raise SBError("点亮动作仅支持 light（点亮）或 unlight（点灭）。")
+        if self._use_cookie_web():
+            res = self._call_web(self._web.light_reply, reply_id, topic_id=topic_id, action=act)
+            return ActionResult(ok=True, message=str(res.get("message") or "操作成功"), data=res)
         data = self._api_request(
             f"/replies/{int(reply_id)}/light/",
             method="POST",

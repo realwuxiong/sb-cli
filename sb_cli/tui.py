@@ -1424,7 +1424,7 @@ class SBApp:
                 self.set_status(f"当前页未找到 #{fl_no} 楼。", "warn")
                 return
             try:
-                res = self.client.light_reply(target.id, act)
+                res = self.client.light_reply(target.id, act, topic_id=self.current_topic.topic_id)
                 self.set_status(res.message, "ok")
                 self.open_topic(self.current_topic.topic_id, reset_pages=False)
             except SBError as exc:

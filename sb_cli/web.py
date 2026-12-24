@@ -214,42 +214,44 @@ def _parse_int_abbrev(raw: str) -> int | None:
 
 
 def parse_logged_in_user_html(html_text: str, *, base_url: str = "https://sb.sb") -> MeProfile | None:
-    """Extract logged-in user info from any authenticated sb.sb HTML page."""
+    """Extract logged-in user info (with public_uid, points, growth, wallets, unread) from sb.sb HTML."""
     if not html_text:
         return None
 
-    uid = 0
-    m_uid = re.search(r"window\.BBS_UID\s*=\s*(\d+)", html_text)
-    if m_uid:
-        uid = int(m_uid.group(1))
+    # Capture entire sidebar user-card (up to the next card or </aside>)
+    side_card = ""
+    m_card = re.search(
+        r'<div class="card sidebar-card user-card">.*?(?=<div class="card\b|</aside>|$)',
+        html_text,
+        re.S,
+    )
+    if m_card:
+        side_card = m_card.group(0)
 
-    # Also detect from nav-user or sidebar user-card links
     nav_block = ""
     m_nav = re.search(r'class="[^"]*nav-user[^"]*"[^>]*>.*?(?=</nav>|</header>|<main)', html_text, re.S)
     if m_nav:
         nav_block = m_nav.group(0)
 
-    side_card = ""
-    m_card = re.search(r'<div class="card sidebar-card user-card">.*?</div>\s*</div>\s*</div>', html_text, re.S)
-    if m_card:
-        side_card = m_card.group(0)
-
-    # Check if visitor card ("访客" + /login/)
+    # Prefer public_uid from sidebar user-card (/u/<public_uid>/) over internal window.BBS_UID
+    uid = 0
+    for block in (side_card, nav_block):
+        m_u = re.search(r'href="/u/(\d+)/"', block)
+        if m_u:
+            uid = int(m_u.group(1))
+            break
     if not uid:
-        for block in (nav_block, side_card):
-            m_u = re.search(r'href="/u/(\d+)/"', block)
-            if m_u:
-                uid = int(m_u.group(1))
-                break
-
+        m_uid = re.search(r"window\.BBS_UID\s*=\s*(\d+)", html_text)
+        if m_uid:
+            uid = int(m_uid.group(1))
     if uid <= 0:
         return None
 
     username = ""
     for pat, src in (
-        (r'class="[^"]*nav-user-name[^"]*"[^>]*>([^<]+)<', nav_block or html_text),
         (r'class="user-name"[^>]*>(?:<[^>]+>)*([^<]+)', side_card or html_text),
-        (rf'href="/u/{uid}/"[^>]*>(?:<span[^>]*>)?([^<]+)', nav_block or side_card or html_text),
+        (r'class="[^"]*nav-user-name[^"]*"[^>]*>(?:<[^>]+>)*([^<]+)', nav_block or html_text),
+        (rf'href="/u/{uid}/"[^>]*>(?:<[^>]+>)*([^<]+)', side_card or nav_block or html_text),
     ):
         m = re.search(pat, src)
         if m and m.group(1).strip() and m.group(1).strip() != "访客":
@@ -270,23 +272,34 @@ def parse_logged_in_user_html(html_text: str, *, base_url: str = "https://sb.sb"
     points: int | None = None
     growth: int | None = None
     topic_count = 0
+    wallets: dict[str, Any] = {}
     search_stats = side_card or html_text
-    for lbl, val in re.findall(
-        r'<span class="user-stat-label">([^<]+)</span>\s*<span class="user-stat-value">([^<]+)</span>',
+    for lbl, val_html in re.findall(
+        r'<span class="user-stat-label">([^<]+)</span>\s*<span class="user-stat-value">(.*?)</span>',
         search_stats,
+        re.S,
     ):
         lbl_s = lbl.strip()
-        num = _parse_int_abbrev(val)
+        val_txt = re.sub(r"<small\b.*?</small>", "", val_html, flags=re.S)
+        val_txt = html_to_plain_text(val_txt)
+        num = _parse_int_abbrev(val_txt)
         if num is None:
             continue
-        if "烧饼" in lbl_s or "财富" in lbl_s:
+        if lbl_s == "烧饼" or "财富" in lbl_s:
             points = num
         elif "成长" in lbl_s:
             growth = num
         elif "帖子" in lbl_s or "主题" in lbl_s:
             topic_count = num
+        elif "游戏币" in lbl_s:
+            wallets["game_coins"] = num
+        elif "大米" in lbl_s:
+            wallets["dami"] = num
+        elif "毛豆" in lbl_s:
+            wallets["maodou"] = num
+        elif "股票" in lbl_s:
+            wallets["mantou"] = {"available": num, "frozen": 0}
 
-    # Unread notification badge & DM unread badge
     unread_notif = 0
     m_nb = re.search(r'class="[^"]*notify-badge[^"]*"[^>]*>\s*(\d+)\s*<', html_text)
     if m_nb:
@@ -308,6 +321,7 @@ def parse_logged_in_user_html(html_text: str, *, base_url: str = "https://sb.sb"
         topic_count=topic_count,
         unread_notifications=unread_notif,
         unread_messages=unread_dm,
+        wallets=wallets,
     )
 
 
@@ -550,18 +564,34 @@ def parse_web_topic_html(html_text: str, topic_id: int, *, base_url: str = "http
 
 def parse_web_notifications_html(html_text: str, *, base_url: str = "https://sb.sb") -> NotificationPage:
     items: list[NotificationItem] = []
-    # Match notification list rows (<li> inside main panel)
-    main_m = re.search(r'<div class="main-panel">.*?(?=<aside class="sidebar">|$)', html_text or "", re.S)
-    block = main_m.group(0) if main_m else (html_text or "")
-    for idx, li in enumerate(re.findall(r'<li\b[^>]*>.*?</li>', block, re.S), 1):
-        if "pagination" in li or "tab" in li[:80]:
-            continue
-        txt = html_to_plain_text(li)
-        if not txt or len(txt) < 2:
-            continue
-        is_unread = ("unread" in li[:160].lower())
-        m_u = re.search(r'href="/u/(\d+)/"[^>]*>(.*?)</a>', li, re.S)
-        sender = UserBrief(uid=int(m_u.group(1)), username=html_to_plain_text(m_u.group(2))) if m_u else None
+    # Split HTML5 <li class="post-item notification-item ..."> (closing </li> is omitted by sb.sb)
+    chunks = re.split(r'(?=<li\s+class="[^"]*notification-item\b)', html_text or "")[1:]
+    for idx, li in enumerate(chunks, 1):
+        # Stop at closing </ul> if last item
+        ul_end = li.find("</ul>")
+        if ul_end != -1:
+            li = li[:ul_end]
+        head = li[:160]
+        is_unread = ("unread" in head.lower())
+
+        kind_lbl = "通知"
+        m_k = re.search(r'class="[^"]*notification-kind[^"]*"[^>]*>(.*?)</span>', li, re.S)
+        if m_k:
+            kind_lbl = html_to_plain_text(m_k.group(1)) or "通知"
+        kind_map = {"回复": "reply", "提及": "mention", "支持": "like", "点亮": "light", "奖励": "points", "邀请": "invite", "通知": "system"}
+        kind_key = kind_map.get(kind_lbl, "system")
+
+        sender: UserBrief | None = None
+        m_u = re.search(r'class="post-title"[^>]*href="/u/(\d+)/"[^>]*>(.*?)</a>', li, re.S)
+        if not m_u:
+            m_u = re.search(r'href="/u/(\d+)/"[^>]*class="post-title"[^>]*>(.*?)</a>', li, re.S)
+        if m_u:
+            sender = UserBrief(uid=int(m_u.group(1)), username=html_to_plain_text(m_u.group(2)))
+        else:
+            m_sys = re.search(r'<span class="post-title"[^>]*>(.*?)</span>', li, re.S)
+            if m_sys:
+                sender = UserBrief(uid=0, username=html_to_plain_text(m_sys.group(1)) or "系统")
+
         m_t = re.search(r'href="(/t/(\d+)/[^"]*)"[^>]*>(.*?)</a>', li, re.S)
         tid = int(m_t.group(2)) if m_t else None
         t_url = abs_url(m_t.group(1), base_url) if m_t else ""
@@ -569,15 +599,25 @@ def parse_web_notifications_html(html_text: str, *, base_url: str = "https://sb.
         rno = None
         if m_t:
             _, rno = extract_topic_id(m_t.group(1))
+
         m_tm = re.search(r'<time[^>]*datetime="([^"]+)"', li)
         cat = m_tm.group(1) if m_tm else ""
+
+        m_body = re.search(r'class="[^"]*notification-content[^"]*"[^>]*>(.*?)</div>\s*</div>', li, re.S)
+        if m_body:
+            content_md, _ = html_to_markdown(m_body.group(1), base_url=base_url)
+            content_plain = html_to_plain_text(m_body.group(1))
+        else:
+            content_plain = html_to_plain_text(li)
+            content_md = content_plain
+
         items.append(
             NotificationItem(
                 id=idx,
-                kind="system",
-                kind_label="通知",
-                content=txt,
-                content_md=txt,
+                kind=kind_key,
+                kind_label=kind_lbl,
+                content=content_plain,
+                content_md=content_md or content_plain,
                 sender=sender,
                 read=not is_unread,
                 created_at=cat,
@@ -674,8 +714,8 @@ def parse_web_dm_thread_html(token: str, html_text: str, *, base_url: str = "htt
 def parse_web_points_html(html_text: str) -> PointsPage:
     pts = 0
     grw = 0
-    for val, lbl in re.findall(
-        r'class="points-counter-value"[^>]*>([^<]+)<.*?class="points-counter-label"[^>]*>([^<]+)<',
+    for lbl, val in re.findall(
+        r'class="points-counter-label"[^>]*>([^<]+)<.*?class="points-counter-value"[^>]*>([^<]+)<',
         html_text or "",
         re.S,
     ):
@@ -686,28 +726,38 @@ def parse_web_points_html(html_text: str) -> PointsPage:
             pts = n
         elif "成长" in lbl:
             grw = n
+
     entries: list[PointEntry] = []
-    for tr in re.findall(r'<tr\b[^>]*>(.*?)</tr>', html_text or "", re.S):
-        tds = [html_to_plain_text(c) for c in re.findall(r'<td\b[^>]*>(.*?)</td>', tr, re.S)]
-        if len(tds) < 3:
+    m_tbl = re.search(r'<table[^>]*class="[^"]*points-ledger[^"]*"[^>]*>(.*?)</table>', html_text or "", re.S)
+    tbl = m_tbl.group(1) if m_tbl else ""
+    # HTML5 omits </tr> and </td>
+    for row in re.split(r"(?=<tr\b)", tbl)[1:]:
+        if "<th" in row[:40]:
             continue
-        m_tm = re.search(r'<time[^>]*datetime="([^"]+)"', tr)
-        cat = m_tm.group(1) if m_tm else tds[0]
-        delta = 0
-        m_d = re.search(r"([+-]\d+)", " ".join(tds))
-        if m_d:
-            delta = int(m_d.group(1))
-        bal = 0
-        m_b = re.search(r"(\d+)", tds[-1])
-        if m_b:
-            bal = int(m_b.group(1))
+        tds = re.split(r"(?=<td\b)", row)[1:]
+        if len(tds) < 4:
+            continue
+        m_tm = re.search(r'<time[^>]*datetime="([^"]+)"', tds[0])
+        cat = m_tm.group(1) if m_tm else html_to_plain_text(tds[0])
+        m_note = re.search(r'class="points-note"[^>]*>(.*?)</span>', tds[1], re.S)
+        note = html_to_plain_text(m_note.group(1)) if m_note else ""
+        reason_raw = re.sub(r'<span class="points-note".*?</span>', "", tds[1], flags=re.S)
+        reason_lbl = html_to_plain_text(reason_raw)
+
+        def _signed(s: str) -> int:
+            m = re.search(r"([+-]?\d+)", html_to_plain_text(s).replace(",", ""))
+            return int(m.group(1)) if m else 0
+
+        delta_p = _signed(tds[2])
+        delta_g = _signed(tds[3]) if len(tds) > 3 else 0
+        bal = _signed(tds[4]) if len(tds) > 4 else 0
         entries.append(
             PointEntry(
-                points=delta,
-                growth=0,
+                points=delta_p,
+                growth=delta_g,
                 reason="",
-                reason_label=tds[1] if len(tds) > 1 else "",
-                note=tds[2] if len(tds) > 2 else "",
+                reason_label=reason_lbl,
+                note=note,
                 balance_points=bal,
                 created_at=cat,
                 created_ts=parse_iso_timestamp(cat),
@@ -962,11 +1012,52 @@ class SBWebSession:
         raise WebSessionError(f"{label}失败（HTTP {st}）")
 
     def vote_topic(self, topic_id: int, action: str = "up") -> dict[str, Any]:
-        tokens = ("vote/up", "topic-action--up", "支持") if action == "up" else ("vote/down", "topic-action--down", "反对")
-        return self._trigger_topic_action(topic_id, tokens, "支持" if action == "up" else "反对")
+        # Live sb.sb uses action='/t/{id}/like/' with text '支持' or '反对'
+        page_path = f"/t/{int(topic_id)}/"
+        status, final_url, _, html_text = self._request(page_path)
+        if "/login/" in final_url:
+            raise WebAuthExpiredError("Cookie 已失效。")
+        if status != 200:
+            raise WebSessionError(f"无法打开主题 #{topic_id}（HTTP {status}）。")
+        label = "支持" if action == "up" else "反对"
+        forms = extract_forms_from_html(html_text)
+        target_form = next(
+            (f for f in forms if "/like/" in f.action and (label in f.raw_text or f.fields.get("action") == action)),
+            None,
+        )
+        if not target_form:
+            raise WebSessionError(f"当前页面未找到「{label}」按钮（可能已投票或不能给自己的主题投票）。")
+        st, _, jdata, _ = self._submit_form(target_form, overrides={}, page_url=page_path, ajax=True)
+        if jdata is not None:
+            if jdata.get("ok"):
+                return {"ok": True, "message": str(jdata.get("message") or f"已{label}"), **jdata}
+            raise WebSessionError(str(jdata.get("message") or f"{label}失败"))
+        if st < 400:
+            return {"ok": True, "message": f"已{label}"}
+        raise WebSessionError(f"{label}失败（HTTP {st}）")
 
     def bookmark_topic(self, topic_id: int) -> dict[str, Any]:
-        return self._trigger_topic_action(topic_id, ("bookmark", "topic-action--save", "收藏"), "收藏")
+        return self._trigger_topic_action(topic_id, (f"/t/{int(topic_id)}/bookmark/", "topic-action--save"), "收藏")
+
+    def light_reply(self, reply_id: int, topic_id: int | None = None, action: str = "light") -> dict[str, Any]:
+        if topic_id is None:
+            raise WebSessionError("Cookie 模式下点亮回帖请先打开对应主题（TUI 中用 /light <#楼层>）。")
+        page_path = f"/t/{int(topic_id)}/"
+        _, final_url, _, html_text = self._request(page_path)
+        if "/login/" in final_url:
+            raise WebAuthExpiredError("Cookie 已失效。")
+        forms = extract_forms_from_html(html_text)
+        target_form = next((f for f in forms if f"/reply/{int(reply_id)}/light/" in f.action), None)
+        if not target_form:
+            raise WebSessionError(f"未找到回帖 #{reply_id} 的点亮按钮。")
+        st, _, jdata, _ = self._submit_form(target_form, overrides={"action": action}, page_url=page_path, ajax=True)
+        if jdata is not None:
+            if jdata.get("ok"):
+                return {"ok": True, "message": str(jdata.get("message") or "点亮成功"), **jdata}
+            raise WebSessionError(str(jdata.get("message") or "点亮失败"))
+        if st < 400:
+            return {"ok": True, "message": "操作成功"}
+        raise WebSessionError(f"点亮失败（HTTP {st}）")
 
     def fetch_notifications(self) -> NotificationPage:
         uid = self._ensure_uid()
@@ -1031,8 +1122,7 @@ class SBWebSession:
         return msg, str((jdata or {}).get("message") or "私信已发送")
 
     def fetch_my_points(self) -> PointsPage:
-        uid = self._ensure_uid()
-        status, final_url, _, body = self._request(f"/u/{uid}/points/")
+        status, final_url, _, body = self._request("/points/")
         if "/login/" in final_url:
             raise WebAuthExpiredError("Cookie 已失效。")
         if status != 200:
