@@ -313,13 +313,35 @@ def parse_logged_in_user_html(html_text: str, *, base_url: str = "https://sb.sb"
             wallets["mantou"] = {"available": num, "frozen": 0}
 
     unread_notif = 0
-    m_nb = re.search(r'class="[^"]*notify-badge[^"]*"[^>]*>\s*(\d+)\s*<', html_text)
-    if m_nb:
-        unread_notif = int(m_nb.group(1))
     unread_dm: int | None = 0
-    m_dm = re.search(r'href="/messages/"[^>]*>.*?(?:badge|unread)[^>]*>\s*(\d+)\s*<', html_text, re.S)
-    if m_dm:
-        unread_dm = int(m_dm.group(1))
+
+    m_json_notif = re.search(
+        r'"noticeURL"\s*:\s*"/u/\d+/notifications/[^"]*"\s*,\s*"notices"\s*:\s*(\d+)',
+        html_text,
+    )
+    if m_json_notif:
+        unread_notif = int(m_json_notif.group(1))
+    else:
+        for m_na in re.finditer(r'<a\b[^>]*href="/u/\d+/notifications/[^"]*"[^>]*>(.*?)</a>', html_text, re.S):
+            m_nb = re.search(r'<(?![^>]*\bhidden\b)[^>]*class="[^"]*(?:badge|unread)[^"]*"[^>]*>\s*(\d+)\s*<', m_na.group(1))
+            if m_nb:
+                unread_notif = int(m_nb.group(1))
+                break
+        else:
+            stripped_dm_links = re.sub(r'<a\b[^>]*href="/messages/"[^>]*>.*?</a>', "", html_text, flags=re.S)
+            m_nb = re.search(r'class="[^"]*notify-badge[^"]*"[^>]*>\s*(\d+)\s*<', stripped_dm_links)
+            if m_nb:
+                unread_notif = int(m_nb.group(1))
+
+    m_json_dm = re.search(r'"messageURL"\s*:\s*"/messages/"\s*,\s*"messages"\s*:\s*(\d+)', html_text)
+    if m_json_dm:
+        unread_dm = int(m_json_dm.group(1))
+    else:
+        for m_da in re.finditer(r'<a\b[^>]*href="/messages/"[^>]*>(.*?)</a>', html_text, re.S):
+            m_dm = re.search(r'<(?![^>]*\bhidden\b)[^>]*class="[^"]*(?:badge|unread)[^"]*"[^>]*>\s*(\d+)\s*<', m_da.group(1))
+            if m_dm:
+                unread_dm = int(m_dm.group(1))
+                break
 
     return MeProfile(
         uid=uid,

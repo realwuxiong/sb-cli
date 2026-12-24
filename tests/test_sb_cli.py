@@ -815,6 +815,48 @@ class TestCookieWebMode(unittest.TestCase):
             with self.assertRaises(WebSessionError):
                 web.create_topic(forum="games", title="测试标题", body_text="测试正文")
 
+    def test_unread_messages_does_not_bleed_from_notification_badge(self) -> None:
+        html_only_notif = """
+        <script>window.BBS_UID=65;</script>
+        <div class="nav-user">
+          <a class="nav-user-item" href="/u/65/notifications/#tabs">我的通知<span class="notify-badge">1</span></a>
+          <a class="nav-user-item" href="/messages/">我的私信</a>
+        </div>
+        <div class="mobile-menu">
+          <a class="mobile-menu-link" href="/u/65/notifications/#tabs">我的通知<span class="notify-badge">1</span></a>
+          <a class="mobile-menu-link" href="/messages/">我的私信</a>
+        </div>
+        """
+        me1 = parse_logged_in_user_html(html_only_notif)
+        self.assertIsNotNone(me1)
+        assert me1 is not None
+        self.assertEqual(me1.unread_notifications, 1)
+        self.assertEqual(me1.unread_messages, 0)
+
+        html_only_dm = """
+        <script>window.BBS_UID=65;</script>
+        <div class="nav-user">
+          <a class="nav-user-item" href="/u/65/notifications/#tabs">我的通知</a>
+          <a class="nav-user-item" href="/messages/">我的私信<span class="notify-badge">2</span></a>
+        </div>
+        """
+        me2 = parse_logged_in_user_html(html_only_dm)
+        self.assertIsNotNone(me2)
+        assert me2 is not None
+        self.assertEqual(me2.unread_notifications, 0)
+        self.assertEqual(me2.unread_messages, 2)
+
+        html_embedded_json = """
+        <script>window.BBS_UID=65;</script>
+        <a href="/messages/">我的私信</a>
+        <script>{"messageURL":"/messages/","messages":0,"name":"MrBurger","noticeURL":"/u/65/notifications/#tabs","notices":3}</script>
+        """
+        me3 = parse_logged_in_user_html(html_embedded_json)
+        self.assertIsNotNone(me3)
+        assert me3 is not None
+        self.assertEqual(me3.unread_notifications, 3)
+        self.assertEqual(me3.unread_messages, 0)
+
     def test_tui_status_view_single_back_and_clean_prompt(self) -> None:
         from sb_cli.client import LoginStatus
         from sb_cli.parsers import CheckinStatus, MeProfile, PointEntry, PointsPage, UserProfile
