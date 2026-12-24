@@ -831,7 +831,7 @@ class SBApp:
                 self.unread_messages = st.me.unread_messages
         if not quiet:
             if st.logged_in and st.me:
-                pts = f"🫓 {st.me.points}" if st.me.points is not None else ""
+                pts = f"🍪 {st.me.points}" if st.me.points is not None else ""
                 self.set_status(f"已登录: {st.me.username} (UID {st.me.uid}) {pts}", "ok")
             else:
                 self.set_status(st.message or "访客模式", "warn")
@@ -1063,7 +1063,7 @@ class SBApp:
         self.points_page = page
         self.points_scroll = 0
         self._push_view("points")
-        self.set_status(f"烧饼 🫓 {page.points} | 成长值 🚀 {page.growth}", "ok")
+        self.set_status(f"烧饼 🍪 {page.points} | 成长值 🚀 {page.growth}", "ok")
 
     def open_status(self) -> None:
         st = self.client.check_login_status()
@@ -1096,7 +1096,7 @@ class SBApp:
         self.status_scroll = 0
         self._push_view("status")
         if st.logged_in and st.me:
-            pts = f" 🫓{st.me.points}" if st.me.points is not None else ""
+            pts = f" 🍪{st.me.points}" if st.me.points is not None else ""
             lv = f" Lv.{st.me.level}" if st.me.level is not None else ""
             self.set_status(f"已登录: {st.me.username} (UID {st.me.uid}{lv}{pts})", "ok")
         else:
@@ -1784,7 +1784,7 @@ class SBApp:
             try:
                 st = self.client.do_checkin(message=arg)
                 if st.result and st.result.get("fresh"):
-                    self.set_status(f"签到成功！获得 🫓 +{st.result.get('total', 0)} 烧饼（连签 {st.streak} 天）", "ok")
+                    self.set_status(f"签到成功！获得 🍪 +{st.result.get('total', 0)} 烧饼（连签 {st.streak} 天）", "ok")
                 else:
                     self.set_status(f"今日已签到（连签 {st.streak} 天）", "ok")
             except ScopeError:
@@ -2162,9 +2162,9 @@ class SBApp:
         elif self.view == "list" and self.special_mode == "search":
             left_plain = f" ‹ 返回 │ 搜索：{truncate_display(self.search_keyword, 16)} "
         elif self.view != "list":
-            left_plain = " ‹ 返回 │ 🫓 烧饼论坛 sb.sb "
+            left_plain = " ‹ 返回 │ 🍪 烧饼论坛 sb.sb "
         else:
-            left_plain = " 🫓 烧饼论坛 sb.sb "
+            left_plain = " 🍪 烧饼论坛 sb.sb "
 
         with self._bg_lock:
             st = self.login_status
@@ -2178,11 +2178,11 @@ class SBApp:
         if st.logged_in and st.me:
             me = st.me
             lv_s = f"Lv.{me.level}" if me.level is not None else ""
-            pts_s = f"🫓{me.points}" if me.points is not None else ""
+            pts_s = f"🍪{me.points}" if me.points is not None else ""
             right_items.append((f"{t.green}{BOLD}{me.username}{RESET} {t.accent}{lv_s}{RESET} {t.yellow}{pts_s}{RESET}", "cmd", "/status"))
             notif_lbl = f"{t.red}{BOLD}🔔{u_n}未读{RESET}" if u_n > 0 else f"{t.muted}🔔通知{RESET}"
             right_items.append((notif_lbl, "notify", "all"))
-            dm_lbl = f"{t.magenta}{BOLD}✉{u_m}私信{RESET}" if (u_m or 0) > 0 else f"{t.muted}✉私信{RESET}"
+            dm_lbl = f"{t.magenta}{BOLD}💬{u_m}私信{RESET}" if (u_m or 0) > 0 else f"{t.muted}💬私信{RESET}"
             right_items.append((dm_lbl, "notify", "dm"))
         else:
             right_items.append((f"{t.yellow}[点击登录 /login]{RESET}", "cmd", "/login"))
@@ -2774,7 +2774,7 @@ class SBApp:
         else:
             stats = f"主题 {u.topic_count} | 回帖 {u.reply_count} | 关注 {u.following_count} | 粉丝 {u.follower_count}"
             if u.points is not None:
-                stats += f" | 烧饼 🫓{u.points}"
+                stats += f" | 烧饼 🍪{u.points}"
             if u.growth is not None:
                 stats += f" | 成长值 🚀{u.growth}"
             lines.append(f" {t.muted}{stats}{RESET}")
@@ -2906,7 +2906,7 @@ class SBApp:
         if not p:
             return [f" {t.muted}（暂无烧饼明细）{RESET}"]
         lines: list[str] = [
-            f" {t.yellow}{BOLD}🫓 当前烧饼: {p.points}{RESET}   {t.accent}🚀 成长值: {p.growth}{RESET}   {t.muted}(共 {p.total} 条记录){RESET}",
+            f" {t.yellow}{BOLD}🍪 当前烧饼: {p.points}{RESET}   {t.accent}🚀 成长值: {p.growth}{RESET}   {t.muted}(共 {p.total} 条记录){RESET}",
             f" {t.divider}{'─' * max(20, cols - 2)}{RESET}",
         ]
         for e in p.entries:
@@ -2914,7 +2914,7 @@ class SBApp:
             col = t.green if e.points > 0 else (t.red if e.points < 0 else t.muted)
             ts = format_abs_time(e.created_ts, e.created_at[:16])
             note = f" · {e.note}" if e.note else ""
-            lines.append(f"  {t.muted}{pad_display(ts, 16)}{RESET}  {col}{BOLD}{pad_display(sp, 6, 'right')} 🫓{RESET}  {e.reason_label}{t.muted}{note} (余 {e.balance_points}){RESET}")
+            lines.append(f"  {t.muted}{pad_display(ts, 16)}{RESET}  {col}{BOLD}{pad_display(sp, 6, 'right')} 🍪{RESET}  {e.reason_label}{t.muted}{note} (余 {e.balance_points}){RESET}")
         max_s = max(0, len(lines) - height)
         self.points_scroll = max(0, min(self.points_scroll, max_s))
         return lines[self.points_scroll : self.points_scroll + height]
@@ -3019,7 +3019,7 @@ class SBApp:
             cur_pts = pts_page.points if (pts_page and pts_page.points) else (me.points or 0)
             cur_grw = pts_page.growth if (pts_page and pts_page.growth) else (me.growth or 0)
             lines.append(
-                f"    核心积分 : {t.yellow}{BOLD}🫓 {cur_pts} 烧饼{RESET}    "
+                f"    核心积分 : {t.yellow}{BOLD}🍪 {cur_pts} 烧饼{RESET}    "
                 f"{t.accent}{BOLD}🚀 {cur_grw} 成长值{RESET}"
             )
             w = me.wallets or {}
@@ -3079,7 +3079,7 @@ class SBApp:
                     note = f" · {e.note}" if e.note else ""
                     row_txt = (
                         f"    {t.muted}{pad_display(ts, 16)}{RESET}  "
-                        f"{col}{BOLD}{pad_display(sp, 6, 'right')} 🫓{RESET}  "
+                        f"{col}{BOLD}{pad_display(sp, 6, 'right')} 🍪{RESET}  "
                         f"{e.reason_label}{t.muted}{note} (余 {e.balance_points}){RESET}"
                     )
                     lines.append(row_txt)

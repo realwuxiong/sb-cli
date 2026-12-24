@@ -340,7 +340,7 @@ def render_topic_detail(
     if detail.bookmark_count:
         meta.append(paint(f"收藏 {detail.bookmark_count}", Style.YELLOW))
     if detail.tip_points:
-        meta.append(paint(f"打赏 🫓{detail.tip_points}({detail.tip_count}人)", Style.YELLOW))
+        meta.append(paint(f"打赏 🍪{detail.tip_points}({detail.tip_count}人)", Style.YELLOW))
     if detail.device:
         meta.append(paint(f"来自 {detail.device}", Style.GRAY))
     lines.append("  ".join(meta))
@@ -467,7 +467,7 @@ def render_user_profile(
             f"粉丝 {profile.follower_count}",
         ]
         if profile.points is not None:
-            stats.append(f"烧饼 🫓{profile.points}")
+            stats.append(f"烧饼 🍪{profile.points}")
         if profile.growth is not None:
             stats.append(f"成长值 🚀{profile.growth}")
         if profile.created_ts:
@@ -514,7 +514,7 @@ def render_me_dashboard(me: MeProfile) -> str:
     lines.append(f"  用户: {paint(me.username, Style.BOLD, Style.GREEN)} (UID {me.uid})  等级: {paint(lv, Style.YELLOW)}")
     pts = str(me.points) if me.points is not None else "-"
     grw = str(me.growth) if me.growth is not None else "-"
-    lines.append(f"  资产: 烧饼 🫓 {paint(pts, Style.BOLD, Style.YELLOW)}  |  成长值 🚀 {paint(grw, Style.CYAN)}")
+    lines.append(f"  资产: 烧饼 🍪 {paint(pts, Style.BOLD, Style.YELLOW)}  |  成长值 🚀 {paint(grw, Style.CYAN)}")
     if me.wallets:
         w_parts: list[str] = []
         if "dami" in me.wallets:
@@ -550,7 +550,7 @@ def render_me_dashboard(me: MeProfile) -> str:
 def render_points_page(page: PointsPage) -> str:
     width = term_width()
     lines = [
-        paint(f"烧饼明细  (当前 🫓 {page.points} 烧饼 | 🚀 {page.growth} 成长值 | 共 {page.total} 条)", Style.BOLD, Style.CYAN),
+        paint(f"烧饼明细  (当前 🍪 {page.points} 烧饼 | 🚀 {page.growth} 成长值 | 共 {page.total} 条)", Style.BOLD, Style.CYAN),
         paint("─" * width, Style.GRAY),
     ]
     if not page.entries:
@@ -563,7 +563,7 @@ def render_points_page(page: PointsPage) -> str:
         note_str = f" · {e.note}" if e.note else ""
         lines.append(
             f"  {paint(pad_display(t_str, 16), Style.DIM)}  "
-            f"{paint(pad_display(sign_p, 7, 'right'), Style.BOLD, p_col)} 🫓"
+            f"{paint(pad_display(sign_p, 7, 'right'), Style.BOLD, p_col)} 🍪"
             f"{paint(g_str, Style.CYAN)}  "
             f"{e.reason_label}{paint(note_str, Style.DIM)}  "
             f"{paint(f'(余 {e.balance_points})', Style.GRAY)}"
@@ -673,7 +673,7 @@ def render_checkin_status(st: CheckinStatus) -> str:
             crit_s = " 💥暴击！" if r.get("crit") else ""
             lines.append(
                 paint(
-                    f"✓ 签到成功！获得 🫓 +{r.get('total', 0)} 烧饼（基础 {r.get('base', 0)} + 奖励 {r.get('bonus', 0)}）{crit_s}",
+                    f"✓ 签到成功！获得 🍪 +{r.get('total', 0)} 烧饼（基础 {r.get('base', 0)} + 奖励 {r.get('bonus', 0)}）{crit_s}",
                     Style.BOLD,
                     Style.GREEN,
                 )
