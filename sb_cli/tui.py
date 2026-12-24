@@ -742,11 +742,19 @@ class SBApp:
             self._clear_graphics_next_frame = True
 
     def _go_back(self) -> None:
-        if self.view_stack:
-            self.view = self.view_stack.pop()
-        else:
-            self.view = "list"
-        self._clear_graphics_next_frame = True
+        if self.view != "list":
+            if self.view_stack:
+                self.view = self.view_stack.pop()
+            else:
+                self.view = "list"
+            self._clear_graphics_next_frame = True
+            return
+        if self.special_mode:
+            self.special_mode = ""
+            self.search_keyword = ""
+            self.view_stack.clear()
+            self._clear_graphics_next_frame = True
+            self.load_topic_list(reset_pages=True)
 
     def _effective_image_protocol(self) -> str:
         return detect_image_protocol(
@@ -1602,16 +1610,19 @@ class SBApp:
             else:
                 self.special_mode = "search"
                 self.search_keyword = arg
+            self.view_stack.clear()
             self.view = "list"
             self.load_topic_list(reset_pages=True)
             return
         if cmd == "/following":
             self.special_mode = "following"
+            self.view_stack.clear()
             self.view = "list"
             self.load_topic_list(reset_pages=True)
             return
         if cmd == "/bookmarks":
             self.special_mode = "bookmarked"
+            self.view_stack.clear()
             self.view = "list"
             self.load_topic_list(reset_pages=True)
             return
@@ -2119,6 +2130,12 @@ class SBApp:
             left_plain = " ‹ 返回 │ 账号状态与个人详情 "
         elif self.view == "help":
             left_plain = " ‹ 返回 │ 帮助与快捷键 "
+        elif self.view == "list" and self.special_mode == "bookmarked":
+            left_plain = " ‹ 返回 │ ★ 我的收藏 "
+        elif self.view == "list" and self.special_mode == "following":
+            left_plain = " ‹ 返回 │ 关注动态 "
+        elif self.view == "list" and self.special_mode == "search":
+            left_plain = f" ‹ 返回 │ 搜索：{truncate_display(self.search_keyword, 16)} "
         elif self.view != "list":
             left_plain = f" ‹ 返回 │ 🫓 烧饼论坛 sb.sb v{__version__} "
         else:
@@ -2448,6 +2465,15 @@ class SBApp:
             title = " 帮助说明（↑↓/滚轮 滚动） "
             right_tag = " [↑↓ 滚动 · Esc 返回] "
             placeholder = "按 ↑↓ / 滚轮 滑动查看全部命令，或直接输入 / 命令..."
+        elif self.special_mode:
+            mode_lbl = {
+                "bookmarked": "我的收藏",
+                "following": "关注动态",
+                "search": f"搜索「{truncate_display(self.search_keyword, 12)}」",
+            }.get(self.special_mode, self.special_mode)
+            title = f" {mode_lbl}（↑↓ 选帖 · Enter 打开） "
+            right_tag = " [Esc/右键 返回首页 · ←→ 切版块] "
+            placeholder = "按 Enter 打开选中帖子，按 Esc / 右键 / 点左上角返回首页..."
         else:
             title = " 输入 / 命令，或直接输入关键词搜索 "
             right_tag = " [↑↓ 选帖 · ←→ 切版块] "
@@ -3103,7 +3129,7 @@ class SBApp:
             self._handle_mouse_click(int(col), int(row))
             return
         if kind == "mouse_right_click":
-            if self.view != "list":
+            if self.view != "list" or self.special_mode:
                 self._go_back()
             else:
                 self._execute_slash("/refresh")
@@ -3162,7 +3188,7 @@ class SBApp:
                 self.input_buf = ""
                 self.input_cursor = 0
                 self.popup_sel = 0
-            elif self.view != "list":
+            elif self.view != "list" or self.special_mode:
                 self._go_back()
             return
         if key == "TAB":
@@ -3326,7 +3352,7 @@ class SBApp:
                 act = reg.action
                 pld = reg.payload
                 if act == "header_back":
-                    if self.view != "list":
+                    if self.view != "list" or self.special_mode:
                         self._go_back()
                     else:
                         self.load_topic_list(reset_pages=False)

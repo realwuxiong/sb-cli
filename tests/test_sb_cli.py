@@ -847,6 +847,54 @@ class TestCookieWebMode(unittest.TestCase):
             app._execute_slash("/p 1")
             self.assertEqual(app.post_page_idx, 0)
 
+    def test_tui_bookmarks_back_button_and_esc(self) -> None:
+        from sb_cli.parsers import TopicListPage, TopicSummary, UserBrief
+        from sb_cli.tui import SBApp
+
+        app = SBApp(cfg=Config())
+        home_page = TopicListPage(topics=[TopicSummary(topic_id=1, title="Home", author=UserBrief(uid=1, username="a"))])
+        bm_page = TopicListPage(topics=[TopicSummary(topic_id=9, title="Bookmarked", author=UserBrief(uid=2, username="b"))])
+
+        def fake_fetch(**kw):
+            return bm_page if kw.get("bookmarked") else home_page
+
+        with mock.patch.object(app.client, "fetch_topics", side_effect=fake_fetch):
+            app.load_topic_list(reset_pages=True)
+            app._push_view("status")
+            app._execute_slash("/bookmarks")
+            self.assertEqual(app.view, "list")
+            self.assertEqual(app.special_mode, "bookmarked")
+            self.assertEqual(app.topics[0].title, "Bookmarked")
+
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf), mock.patch("shutil.get_terminal_size", return_value=os.terminal_size((110, 30))):
+                app.render()
+            plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", buf.getvalue())
+            self.assertIn("‹ 返回 │ ★ 我的收藏", plain)
+
+            # Pressing Esc exits bookmarks back to normal topic list
+            app._handle_key("ESC")
+            self.assertEqual(app.view, "list")
+            self.assertEqual(app.special_mode, "")
+            self.assertEqual(app.topics[0].title, "Home")
+
+            # Re-enter bookmarks and click top-left header_back region
+            app._execute_slash("/bookmarks")
+            self.assertEqual(app.special_mode, "bookmarked")
+            buf2 = io.StringIO()
+            with mock.patch("sys.stdout", buf2), mock.patch("shutil.get_terminal_size", return_value=os.terminal_size((110, 30))):
+                app.render()
+            app._handle_mouse_click(3, 1)
+            self.assertEqual(app.special_mode, "")
+            self.assertEqual(app.topics[0].title, "Home")
+
+            # Re-enter bookmarks and right-click to exit
+            app._execute_slash("/bookmarks")
+            self.assertEqual(app.special_mode, "bookmarked")
+            app._handle_event("mouse_right_click", (20, 10))
+            self.assertEqual(app.special_mode, "")
+            self.assertEqual(app.topics[0].title, "Home")
+
 
 if __name__ == "__main__":
     unittest.main()
