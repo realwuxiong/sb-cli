@@ -2894,7 +2894,8 @@ class SBApp:
         if self.cfg.effective_theme() == "auto" and self._detected_bg is None:
             probes.append("\x1b]11;?\x07")
         if self.cfg.effective_image_protocol() == "auto":
-            probes.append(terminal_probe_sequences())
+            raw_probe = terminal_probe_sequences()
+            probes.append(raw_probe.decode("ascii", errors="ignore") if isinstance(raw_probe, (bytes, bytearray)) else str(raw_probe))
         if not probes:
             return
         try:

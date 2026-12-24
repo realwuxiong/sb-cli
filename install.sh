@@ -430,7 +430,17 @@ write_launchers() {
             *) use_deps=1 ;;
         esac
     fi
-    for name in sb sbcli; do
+    local installed_names=()
+    for name in sb sbcli sb-cli; do
+        local target="${BIN_DIR}/${name}"
+        # Never follow or clobber a foreign symlink/binary (e.g. sing-box's /usr/local/bin/sb)
+        if [[ "$name" == "sb" ]] && { [[ -L "$target" ]] || [[ -e "$target" ]]; }; then
+            if ! grep -q "sb_cli\.cli" "$target" 2>/dev/null; then
+                warn "检测到 ${target} 已存在且属于其他程序（如 sing-box），已保留原命令；请使用 sbcli 或 sb-cli 启动烧饼论坛。"
+                continue
+            fi
+        fi
+        rm -f "$target"
         {
             printf '#!%s\n' "${PYTHON_BIN}"
             printf 'import sys\n\n'
@@ -441,10 +451,11 @@ write_launchers() {
             printf '\nfrom sb_cli.cli import main\n\n'
             printf 'if __name__ == "__main__":\n'
             printf '    raise SystemExit(main())\n'
-        } > "${BIN_DIR}/${name}"
-        chmod +x "${BIN_DIR}/${name}"
+        } > "$target"
+        chmod +x "$target"
+        installed_names+=("${target}")
     done
-    ok "已安装命令入口: ${BIN_DIR}/sb 与 ${BIN_DIR}/sbcli"
+    ok "已安装命令入口: ${installed_names[*]}"
 }
 
 main() {

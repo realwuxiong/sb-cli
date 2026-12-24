@@ -443,6 +443,16 @@ class TestTUIAndCLIHelpers(unittest.TestCase):
         self.assertIn("\x1b_Gf=100;DEMO\x1b\\", out)
         self.assertGreater(out.index("\x1b_Gf=100;DEMO\x1b\\"), out.index("\x1b[?2026l"))
 
+        # Verify _probe_osc11 handles bytes returned by terminal_probe_sequences() without TypeError
+        app2 = SBApp(cfg=Config(theme="auto", image_protocol="auto"))
+        probe_buf = io.StringIO()
+        fake_in = mock.MagicMock()
+        fake_in.read_events.return_value = []
+        with mock.patch("sys.stdout", probe_buf):
+            app2._probe_osc11(fake_in)
+        self.assertIn("\x1b]11;?\x07", probe_buf.getvalue())
+        self.assertIn("\x1b_Gi=31", probe_buf.getvalue())
+
     def test_updater_version_helpers(self) -> None:
         self.assertEqual(extract_version_from_init('__version__ = "0.2.3"'), "0.2.3")
         self.assertTrue(is_newer_version("0.2.0", "0.1.9"))
