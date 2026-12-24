@@ -284,8 +284,10 @@ SLASH_COMMANDS: tuple[SlashCommand, ...] = (
     SlashCommand("/following", "/following", "查看我关注的人的主题"),
     SlashCommand("/checkin", "/checkin", "每日签到（查看说明或官方端签到）"),
     SlashCommand("/image", "/image [编号|协议]", "原生协议高清预览图片或切换协议"),
-    SlashCommand("/next", "/next", "下一页"),
-    SlashCommand("/prev", "/prev", "上一页"),
+    SlashCommand("/page", "/page <页码|last>", "跳转到指定页（首页列表 / 帖子回复翻页，同 /p）"),
+    SlashCommand("/next", "/next", "下一页（同 /n）"),
+    SlashCommand("/prev", "/prev", "上一页（同 /pr）"),
+    SlashCommand("/last", "/last", "跳到当前帖子最后一页回复"),
     SlashCommand("/refresh", "/refresh", "刷新当前页面"),
     SlashCommand("/login", "/login [Cookie或cURL]", "粘贴浏览器 Copy as cURL 或 Cookie 立即登录"),
     SlashCommand("/logout", "/logout", "登出并清除本地 Cookie 与令牌"),
@@ -1775,11 +1777,17 @@ class SBApp:
         if cmd in ("/image", "/img"):
             self._preview_image(arg)
             return
-        if cmd == "/next":
+        if cmd in ("/page", "/p"):
+            self._handle_page_cmd(arg)
+            return
+        if cmd in ("/next", "/n"):
             self._page_next()
             return
-        if cmd == "/prev":
+        if cmd in ("/prev", "/pr"):
             self._page_prev()
+            return
+        if cmd == "/last":
+            self._page_last()
             return
         if cmd == "/theme":
             m = arg.lower() if arg.lower() in ("light", "dark", "auto") else ("light" if self.theme.name == "dark" else "dark")
@@ -1839,6 +1847,93 @@ class SBApp:
                 return
             self.post_page_idx -= 1
             self.open_topic(self.current_topic.topic_id, reset_pages=False)
+
+    def _page_last(self) -> None:
+        if self.view == "post" and self.current_topic:
+            self.open_topic(self.current_topic.topic_id, reset_pages=False, scroll_to_bottom=True)
+            return
+        self.set_status("当前页面不支持 /last（帖子详情页可用 /last 跳至末页）。", "warn")
+
+    def _handle_page_cmd(self, arg: str) -> None:
+        raw = (arg or "").strip().lower()
+        if not raw:
+            self.set_status("用法: /page <正整数页码>（如 /page 2 或 /p 3，也支持 next / prev / last）", "warn")
+            return
+        if raw in ("next", "n", "+"):
+            self._page_next()
+            return
+        if raw in ("prev", "p", "pr", "-"):
+            self._page_prev()
+            return
+        if raw in ("first", "1"):
+            raw = "1"
+        elif raw in ("last", "end"):
+            self._page_last()
+            return
+        if not raw.isdigit() or int(raw) < 1:
+            self.set_status("用法: /page <正整数页码>（如 /page 2 或 /p 3）", "warn")
+            return
+        target_page = int(raw)
+        target_idx = target_page - 1
+
+        if self.view == "list":
+            if target_idx == self.list_page_idx:
+                self.set_status(f"当前已在第 {target_page} 页。", "info")
+                return
+            if target_idx < len(self.list_cursor_stack):
+                self.list_page_idx = target_idx
+                self.load_topic_list(reset_pages=False)
+                return
+            # Jump to the furthest known page first so list_next_cursor matches it
+            furthest = len(self.list_cursor_stack) - 1
+            if self.list_page_idx != furthest or (not self.list_next_cursor and not self.topics):
+                self.list_page_idx = furthest
+                self.load_topic_list(reset_pages=False)
+            max_hops = 25
+            hops = 0
+            while self.list_page_idx < target_idx and self.list_next_cursor and hops < max_hops:
+                nxt = self.list_next_cursor
+                if self.list_page_idx + 1 >= len(self.list_cursor_stack):
+                    self.list_cursor_stack.append(nxt)
+                self.list_page_idx += 1
+                self.load_topic_list(reset_pages=False)
+                hops += 1
+            if self.list_page_idx < target_idx:
+                if not self.list_next_cursor:
+                    self.set_status(f"已到达最后一页（第 {self.list_page_idx + 1} 页）。", "info")
+                else:
+                    self.set_status(f"单次最多向后翻 {max_hops} 页，当前已到第 {self.list_page_idx + 1} 页（可再次输入 /page {target_page} 继续）。", "warn")
+            return
+
+        if self.view == "post" and self.current_topic:
+            if target_idx == self.post_page_idx:
+                self.set_status(f"当前已在回复第 {target_page} 页。", "info")
+                return
+            if target_idx < len(self.post_cursor_stack):
+                self.post_page_idx = target_idx
+                self.open_topic(self.current_topic.topic_id, reset_pages=False)
+                return
+            furthest_p = len(self.post_cursor_stack) - 1
+            if self.post_page_idx != furthest_p:
+                self.post_page_idx = furthest_p
+                self.open_topic(self.current_topic.topic_id, reset_pages=False)
+            max_hops = 25
+            hops = 0
+            while self.post_page_idx < target_idx and self.current_topic and self.current_topic.next_cursor and hops < max_hops:
+                nxt = self.current_topic.next_cursor
+                if self.post_page_idx + 1 >= len(self.post_cursor_stack):
+                    self.post_cursor_stack.append(nxt)
+                self.post_page_idx += 1
+                self.open_topic(self.current_topic.topic_id, reset_pages=False)
+                hops += 1
+            if self.post_page_idx < target_idx:
+                if not (self.current_topic and self.current_topic.next_cursor):
+                    self.set_status(f"已到达回复最后一页（第 {self.post_page_idx + 1} 页）。", "info")
+                else:
+                    self.set_status(f"单次最多向后翻 {max_hops} 页，当前已到回复第 {self.post_page_idx + 1} 页。", "warn")
+            return
+
+        self.set_status("当前视图不支持 /page 翻页（首页列表和帖子详情页可用）。", "warn")
 
     def _select_tab(self, idx: int) -> None:
         self.tab_idx = idx % len(TUI_TABS)
@@ -2311,9 +2406,9 @@ class SBApp:
             title = " 输入回复直接回车发送，或输入 / 命令 "
             right_tag = " [Tab 选楼层 · /img 看图 · ←→ 翻页] " if has_imgs else " [Tab 选楼层 · ←→ 翻页] "
             placeholder = (
-                "说点什么...（或输入 /op /floor /vote /bookmark /img /back）"
+                "说点什么...（或输入 /op /floor /page 2 /last /img /back）"
                 if has_imgs
-                else "说点什么...（或输入 /op /floor /vote /bookmark /next /back）"
+                else "说点什么...（或输入 /op /floor /page 2 /last /vote /back）"
             )
         elif self.view == "dm":
             if self.current_dm and (self.current_dm.blocked or not self.current_dm.can_send):

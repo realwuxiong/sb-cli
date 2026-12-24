@@ -809,6 +809,44 @@ class TestCookieWebMode(unittest.TestCase):
         self.assertIn("点击楼层/Tab @回复", plain)
         self.assertNotIn("sb>", plain)
 
+    def test_tui_page_command_jumps_forward_and_back_on_list_and_post(self) -> None:
+        from sb_cli.parsers import TopicDetail, TopicListPage, TopicSummary, UserBrief
+        from sb_cli.tui import SBApp
+
+        app = SBApp(cfg=Config())
+        pages = {
+            "": TopicListPage(topics=[TopicSummary(topic_id=1, title="P1", author=UserBrief(uid=1, username="a"))], next_cursor="c2"),
+            "c2": TopicListPage(topics=[TopicSummary(topic_id=2, title="P2", author=UserBrief(uid=1, username="a"))], next_cursor="c3"),
+            "c3": TopicListPage(topics=[TopicSummary(topic_id=3, title="P3", author=UserBrief(uid=1, username="a"))], next_cursor="c4"),
+            "c4": TopicListPage(topics=[TopicSummary(topic_id=4, title="P4", author=UserBrief(uid=1, username="a"))], next_cursor=""),
+        }
+        with mock.patch.object(app.client, "fetch_topics", side_effect=lambda **kw: pages[kw.get("cursor", "")]):
+            app.load_topic_list(reset_pages=True)
+            self.assertEqual(app.list_page_idx, 0)
+            self.assertEqual(app.topics[0].title, "P1")
+            app._execute_slash("/page 2")
+            self.assertEqual(app.list_page_idx, 1)
+            self.assertEqual(app.topics[0].title, "P2")
+            app._execute_slash("/p 1")
+            self.assertEqual(app.list_page_idx, 0)
+            self.assertEqual(app.topics[0].title, "P1")
+            app._execute_slash("/page 4")
+            self.assertEqual(app.list_page_idx, 3)
+            self.assertEqual(app.topics[0].title, "P4")
+
+        # Post view /page 2 and /page 1
+        post_pages = {
+            "": TopicDetail(topic_id=100, title="T", author=UserBrief(uid=1, username="a"), next_cursor="pc2"),
+            "pc2": TopicDetail(topic_id=100, title="T", author=UserBrief(uid=1, username="a"), next_cursor=""),
+        }
+        with mock.patch.object(app.client, "fetch_topic", side_effect=lambda tid, **kw: post_pages[kw.get("cursor", "")]):
+            app.open_topic(100)
+            self.assertEqual(app.post_page_idx, 0)
+            app._execute_slash("/page 2")
+            self.assertEqual(app.post_page_idx, 1)
+            app._execute_slash("/p 1")
+            self.assertEqual(app.post_page_idx, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
