@@ -14,6 +14,7 @@ from typing import Any
 
 from sb_cli.auth import OAuthError, apply_token_bundle, refresh_access_token
 from sb_cli.config import Config, save_config
+from sb_cli.web import SBWebSession, WebAuthExpiredError, WebSessionError
 from sb_cli.parsers import (
     CheckinStatus,
     FloorBox,
@@ -138,6 +139,18 @@ class SBClient:
         self.persist_tokens = persist_tokens
         self._opener = self._build_opener()
         self._refresh_lock = threading.Lock()
+        self._web = SBWebSession(config, timeout=timeout)
+
+    def _use_cookie_web(self) -> bool:
+        return self.config.has_cookie_auth() and not self.config.has_bearer_auth()
+
+    def _call_web(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return fn(*args, **kwargs)
+        except WebAuthExpiredError as exc:
+            raise AuthRequiredError(str(exc), status=401, error_code="cookie_expired") from exc
+        except WebSessionError as exc:
+            raise SBError(str(exc)) from exc
 
     @property
     def base_url(self) -> str:
@@ -222,15 +235,15 @@ class SBClient:
         require_auth: bool = False,
         idempotent: bool = False,
     ) -> dict[str, Any]:
-        if require_auth and not self.config.has_auth():
+        if require_auth and not self.config.has_bearer_auth():
             raise AuthRequiredError(
-                "该操作需要登录烧饼论坛。请先运行 `sb login`（或在 TUI 输入 `/login`）完成 OIDC 授权登录。",
+                "该操作需要登录烧饼论坛。请先运行 `sb config import-curl`（或在 TUI 输入 `/login` 粘贴 cURL）导入 Cookie，或使用 `sb login --client-id <ID>` 完成 OIDC 授权。",
                 status=401,
                 error_code="unauthorized",
             )
 
         # Proactively refresh expiring access token before sending request
-        if self.config.has_auth() and self.config.token_is_expiring():
+        if self.config.has_bearer_auth() and self.config.token_is_expiring():
             self._try_refresh_token()
 
         norm_path = path if path.startswith("/") else f"/{path}"
@@ -250,7 +263,7 @@ class SBClient:
 
         for attempt in range(2):
             headers = self._headers(
-                include_auth=self.config.has_auth(),
+                include_auth=self.config.has_bearer_auth(),
                 json_body=(body_bytes is not None),
                 idempotency_key=idem_key,
             )
@@ -407,6 +420,11 @@ class SBClient:
         if cursor:
             params["cursor"] = cursor
 
+        if following and self._use_cookie_web():
+            return self._call_web(self._web.fetch_list_page, cursor or "/following/", source="following")
+        if bookmarked and self._use_cookie_web():
+            return self._call_web(self._web.fetch_list_page, cursor or "/bookmarks/", source="bookmarked")
+
         data = self._api_request("/topics/", params=params, require_auth=(following or bookmarked))
         return parse_topic_list(data, forum=f_slug, kind=k_norm or "", base_url=self.base_url)
 
@@ -433,7 +451,10 @@ class SBClient:
         if cursor:
             params["cursor"] = cursor
         data = self._api_request(f"/topics/{int(topic_id)}/", params=params)
-        return parse_topic_detail(data, base_url=self.base_url)
+        detail = parse_topic_detail(data, base_url=self.base_url)
+        if detail.locked and self.config.has_cookie_auth():
+            return self._call_web(self._web.fetch_locked_topic, topic_id)
+        return detail
 
     def fetch_floor_box(
         self,
@@ -482,6 +503,11 @@ class SBClient:
             params["forum"] = f_slug
         if cursor:
             params["cursor"] = cursor
+        if self._use_cookie_web():
+            if fld == "user":
+                raise SBError("Cookie 网页模式暂仅支持帖子搜索（OIDC 令牌模式支持按用户搜索）。")
+            page = self._call_web(self._web.search_web, q)
+            return page, [], page.next_cursor
         data = self._api_request("/search/", params=params, require_auth=True)
         next_cur = str(data.get("next") or "")
         if fld == "user":
@@ -519,6 +545,8 @@ class SBClient:
         return users, int(data.get("total") or len(users)), str(data.get("next") or "")
 
     def fetch_me(self) -> MeProfile:
+        if self._use_cookie_web():
+            return self._call_web(self._web.fetch_me)
         data = self._api_request("/me/", require_auth=True)
         return parse_me_profile(data, base_url=self.base_url)
 
@@ -527,13 +555,16 @@ class SBClient:
             return LoginStatus(logged_in=False, state="unconfigured", message="未登录（访客模式）")
         try:
             me = self.fetch_me()
-            return LoginStatus(logged_in=True, state="logged_in", me=me, message="已登录")
+            mode = "Cookie" if self._use_cookie_web() else "OIDC"
+            return LoginStatus(logged_in=True, state="logged_in", me=me, message=f"已登录 ({mode})")
         except AuthRequiredError as exc:
             return LoginStatus(logged_in=False, state="expired", message=str(exc))
         except SBError as exc:
             return LoginStatus(logged_in=False, state="error", message=str(exc))
 
     def fetch_my_points(self, *, cursor: str = "", limit: int = 30) -> PointsPage:
+        if self._use_cookie_web():
+            return self._call_web(self._web.fetch_my_points)
         params: dict[str, Any] = {"limit": max(1, min(50, int(limit)))}
         if cursor:
             params["cursor"] = cursor
@@ -567,6 +598,8 @@ class SBClient:
         cursor: str = "",
         limit: int = 30,
     ) -> NotificationPage:
+        if self._use_cookie_web():
+            return self._call_web(self._web.fetch_notifications)
         params: dict[str, Any] = {"limit": max(1, min(50, int(limit)))}
         if kinds:
             params["kinds"] = ",".join(k.strip() for k in kinds if k.strip())
@@ -576,14 +609,21 @@ class SBClient:
         return parse_notifications(data, base_url=self.base_url)
 
     def mark_notifications_read(self) -> ActionResult:
+        if self._use_cookie_web():
+            res = self._call_web(self._web.mark_notifications_read)
+            return ActionResult(ok=True, message=res.get("message", "已将全部通知标记为已读"), data=res)
         data = self._api_request("/notifications/read/", method="POST", require_auth=True)
         return ActionResult(ok=True, message="已将全部通知标记为已读", data=data)
 
     def fetch_conversations(self) -> list[MessageConversation]:
+        if self._use_cookie_web():
+            return self._call_web(self._web.fetch_conversations)
         data = self._api_request("/messages/", require_auth=True)
         return parse_conversations(data, base_url=self.base_url)
 
     def fetch_message_thread(self, token: str, *, before: int | None = None, limit: int = 40) -> MessageThread:
+        if self._use_cookie_web():
+            return self._call_web(self._web.fetch_message_thread, token)
         params: dict[str, Any] = {"limit": max(1, min(100, int(limit)))}
         if before is not None:
             params["before"] = int(before)
@@ -594,6 +634,8 @@ class SBClient:
         text = (content or "").strip()
         if not text:
             raise SBError("私信内容不能为空。")
+        if self._use_cookie_web():
+            return self._call_web(self._web.send_message, token, text)
         payload: dict[str, Any] = {"content": text}
         if reply_to is not None:
             payload["reply_to"] = int(reply_to)
@@ -638,6 +680,9 @@ class SBClient:
         clean_body = (body or "").strip()
         if not clean_title or not clean_body:
             raise SBError("标题和正文不能为空。")
+        if self._use_cookie_web():
+            res = self._call_web(self._web.create_topic, forum=f_slug, title=clean_title, body_text=clean_body)
+            return ActionResult(ok=True, message=str(res.get("message") or "发帖成功"), data=res)
         data = self._api_request(
             "/topics/",
             method="POST",
@@ -675,6 +720,9 @@ class SBClient:
         clean_body = (body or "").strip()
         if not clean_body:
             raise SBError("回复内容不能为空。")
+        if self._use_cookie_web():
+            res = self._call_web(self._web.post_reply, topic_id, clean_body)
+            return ActionResult(ok=True, message=str(res.get("message") or "回复成功"), data=res)
         data = self._api_request(
             f"/topics/{int(topic_id)}/replies/",
             method="POST",
@@ -710,6 +758,9 @@ class SBClient:
         act = action.strip().lower()
         if act not in ("up", "down"):
             raise SBError("投票动作仅支持 up（支持）或 down（反对）。")
+        if self._use_cookie_web():
+            res = self._call_web(self._web.vote_topic, topic_id, act)
+            return ActionResult(ok=True, message=str(res.get("message") or "投票成功"), data=res)
         data = self._api_request(
             f"/topics/{int(topic_id)}/vote/",
             method="POST",
@@ -737,6 +788,9 @@ class SBClient:
         return ActionResult(ok=True, message=f"{verb}（当前点亮 {data.get('light_count', 0)}）", data=data)
 
     def bookmark_topic(self, topic_id: int, *, on: bool = True) -> ActionResult:
+        if self._use_cookie_web():
+            res = self._call_web(self._web.bookmark_topic, topic_id)
+            return ActionResult(ok=True, message=str(res.get("message") or "收藏状态已更新"), data=res)
         data = self._api_request(
             f"/topics/{int(topic_id)}/bookmark/",
             method="POST",
@@ -803,10 +857,14 @@ class SBClient:
     # ── Check-in (official app endpoint; gracefully handles 403) ─
 
     def fetch_checkin_status(self) -> CheckinStatus:
+        if self._use_cookie_web():
+            return self._call_web(self._web.fetch_checkin_status)
         data = self._api_request("/checkin/", require_auth=True)
         return parse_checkin_status(data)
 
     def do_checkin(self, *, message: str = "", crit_card: bool = False) -> CheckinStatus:
+        if self._use_cookie_web():
+            return self._call_web(self._web.fetch_checkin_status)
         payload: dict[str, Any] = {"crit_card": bool(crit_card)}
         if message.strip():
             payload["message"] = message.strip()

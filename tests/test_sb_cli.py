@@ -32,11 +32,21 @@ from sb_cli.config import (
     Config,
     append_cli_log,
     clear_config,
+    extract_headers_from_curl,
     get_total_log_bytes,
     load_config,
+    mask_cookie,
     mask_secret,
+    merge_cookie_header,
     read_cli_logs,
     save_config,
+)
+from sb_cli.web import (
+    extract_forms_from_html,
+    parse_logged_in_user_html,
+    parse_web_conversations_html,
+    parse_web_topic_html,
+    parse_web_topic_list_html,
 )
 from sb_cli.parsers import (
     extract_topic_id,
@@ -393,6 +403,103 @@ class TestTUIAndCLIHelpers(unittest.TestCase):
         nout = render_notifications(np)
         self.assertIn("Showfom", nout)
         self.assertIn("测试", nout)
+
+
+class TestCookieWebMode(unittest.TestCase):
+    def test_extract_curl_and_merge_cookies(self) -> None:
+        curl_cmd = (
+            "curl 'https://sb.sb/' \\\n"
+            "  -H 'user-agent: Mozilla/5.0 TestBrowser' \\\n"
+            "  -b '__Host-bbs_session=sess123456; __Host-bbs_csrf=oldcsrf'"
+        )
+        ck, ua = extract_headers_from_curl(curl_cmd)
+        self.assertIn("__Host-bbs_session=sess123456", ck)
+        self.assertEqual(ua, "Mozilla/5.0 TestBrowser")
+        self.assertIn("...", mask_cookie(ck))
+
+        merged = merge_cookie_header(ck, ["__Host-bbs_csrf=newcsrf; Path=/; HttpOnly; Secure"])
+        self.assertIn("__Host-bbs_session=sess123456", merged)
+        self.assertIn("__Host-bbs_csrf=newcsrf", merged)
+        self.assertNotIn("oldcsrf", merged)
+
+        # Raw cookie paste without curl prefix
+        ck2, ua2 = extract_headers_from_curl("Cookie: a=1; b=2")
+        self.assertEqual(ck2, "a=1; b=2")
+        self.assertEqual(ua2, "")
+
+    def test_form_extractor_and_web_parsers(self) -> None:
+        sample_html = """
+        <script>window.BBS_UID=1050;</script>
+        <div class="nav-user"><span class="nav-user-name">ER</span><span class="notify-badge">3</span></div>
+        <div class="card sidebar-card user-card"><div><div>
+          <a class="user-name" href="/u/1050/">ER</a>
+          <span class="level-badge-n">Lv.16</span>
+          <div class="user-stats">
+            <span class="user-stat-label">烧饼</span><span class="user-stat-value">1271</span>
+            <span class="user-stat-label">成长值</span><span class="user-stat-value">1870</span>
+          </div>
+        </div></div></div>
+        <form id="reply-form" method="post" action="/t/30606/reply/">
+          <input type="hidden" name="_csrf" value="tok_xyz">
+          <textarea name="body"></textarea>
+        </form>
+        """
+        me = parse_logged_in_user_html(sample_html)
+        self.assertIsNotNone(me)
+        assert me is not None
+        self.assertEqual(me.uid, 1050)
+        self.assertEqual(me.username, "ER")
+        self.assertEqual(me.level, 16)
+        self.assertEqual(me.points, 1271)
+        self.assertEqual(me.growth, 1870)
+        self.assertEqual(me.unread_notifications, 3)
+
+        forms = extract_forms_from_html(sample_html)
+        self.assertEqual(len(forms), 1)
+        self.assertEqual(forms[0].action, "/t/30606/reply/")
+        self.assertEqual(forms[0].fields["_csrf"], "tok_xyz")
+        self.assertIn("body", forms[0].textareas)
+
+        list_html = """
+        <li class="post-item"><div class="post-body">
+          <a class="post-title" href="/t/30606/">测试搜索结果</a>
+          <span class="post-meta-author"><a href="/u/1050/">ER</a></span>
+          <a class="post-forum-badge" href="/go/invest/">投资</a>
+          <span class="post-meta-views">99</span>
+          <span class="post-meta-replies">12</span>
+        </div></li>
+        """
+        page = parse_web_topic_list_html(list_html)
+        self.assertEqual(len(page.topics), 1)
+        self.assertEqual(page.topics[0].topic_id, 30606)
+        self.assertEqual(page.topics[0].forum_slug, "invest")
+        self.assertEqual(page.topics[0].view_count, 99)
+
+        dm_html = """
+        <a class="dm-conv" href="/messages/tok_abc/" data-dm-name="Showfom">
+          <span class="dm-conv-name">Showfom</span>
+          <span class="dm-conv-preview">你好</span>
+          <span class="dm-unread">2</span>
+        </a>
+        """
+        convs = parse_web_conversations_html(dm_html)
+        self.assertEqual(len(convs), 1)
+        self.assertEqual(convs[0].token, "tok_abc")
+        self.assertEqual(convs[0].unread, 2)
+
+    def test_client_routes_cookie_mode_to_web_session(self) -> None:
+        cfg = Config(cookie="__Host-bbs_session=test_sess")
+        client = SBClient(cfg, persist_tokens=False)
+        self.assertEqual(cfg.auth_mode(), "cookie")
+        with mock.patch.object(
+            client._web,
+            "post_reply",
+            return_value={"ok": True, "message": "回复成功", "url": "/t/30606/"},
+        ) as m_post:
+            res = client.post_reply(30606, "前排支持")
+            self.assertTrue(res.ok)
+            self.assertEqual(res.message, "回复成功")
+            m_post.assert_called_once_with(30606, "前排支持")
 
 
 if __name__ == "__main__":

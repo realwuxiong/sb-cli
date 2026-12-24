@@ -32,6 +32,7 @@ from sb_cli.client import (
 )
 from sb_cli.config import (
     Config,
+    extract_headers_from_curl,
     load_config,
     save_config,
     save_list_cache,
@@ -280,8 +281,8 @@ SLASH_COMMANDS: tuple[SlashCommand, ...] = (
     SlashCommand("/next", "/next", "下一页"),
     SlashCommand("/prev", "/prev", "上一页"),
     SlashCommand("/refresh", "/refresh", "刷新当前页面"),
-    SlashCommand("/login", "/login", "查看 OIDC 登录引导 / 刷新登录态"),
-    SlashCommand("/logout", "/logout", "登出并撤销本地令牌"),
+    SlashCommand("/login", "/login [Cookie或cURL]", "粘贴浏览器 Copy as cURL 或 Cookie 立即登录"),
+    SlashCommand("/logout", "/logout", "登出并清除本地 Cookie 与令牌"),
     SlashCommand("/status", "/status", "刷新当前登录账号信息"),
     SlashCommand("/theme", "/theme [light|dark|auto]", "切换白底 / 黑底 / 自动主题"),
     SlashCommand("/update", "/update [now]", "检查版本更新（now 立即更新）"),
@@ -638,6 +639,7 @@ class SBApp:
         self.input_buf: str = ""
         self.input_cursor: int = 0
         self.popup_sel: int = 0
+        self.awaiting_login_paste: bool = False
 
         # Terminal & click state
         self._click_regions: list[_ClickRegion] = []
@@ -1140,6 +1142,14 @@ class SBApp:
                 self._activate_selected_notify()
             return
 
+        if self.awaiting_login_paste:
+            self.awaiting_login_paste = False
+            if text:
+                self._import_login_cookie(text)
+            else:
+                self.set_status("已取消登录导入。", "warn")
+            return
+
         if text.startswith("/"):
             self._execute_slash(text)
             return
@@ -1195,6 +1205,18 @@ class SBApp:
             elif item.sender and item.sender.uid:
                 self.open_user(item.sender.uid)
 
+    def _import_login_cookie(self, raw_text: str) -> None:
+        cookie, ua = extract_headers_from_curl(raw_text)
+        if not cookie:
+            self.set_status("未识别到 Cookie，请粘贴浏览器 `Copy as cURL (bash)` 或 `key=val; ...` Cookie。", "err")
+            return
+        self.cfg.cookie = cookie
+        if ua:
+            self.cfg.user_agent = ua
+        save_config(self.cfg)
+        self.client = SBClient(self.cfg)
+        self.refresh_login_status(quiet=False)
+
     def _execute_slash(self, raw: str) -> None:
         parts = raw.split(None, 1)
         cmd = parts[0].lower()
@@ -1236,22 +1258,25 @@ class SBApp:
             self.refresh_login_status(quiet=False)
             return
         if cmd == "/login":
-            self.set_status(
-                "请在终端执行 `sb login` 完成官方 OIDC PKCE 授权登录（支持自动回调或 --manual）。",
-                "info",
-            )
+            if arg:
+                self._import_login_cookie(arg)
+            else:
+                self.awaiting_login_paste = True
+                self.set_status("请直接粘贴浏览器 Copy as cURL (bash) 或 Cookie 后按 Enter（Esc 取消）", "info")
             return
         if cmd == "/logout":
             if self.cfg.refresh_token:
                 revoke_token(cfg=self.cfg, token=self.cfg.refresh_token)
+            self.cfg.cookie = ""
             self.cfg.access_token = ""
             self.cfg.refresh_token = ""
             self.cfg.token_expires_at = 0.0
             save_config(self.cfg)
+            self.client = SBClient(self.cfg)
             self.login_status = LoginStatus(logged_in=False, state="unconfigured", message="已登出")
             self.unread_notifications = 0
             self.unread_messages = None
-            self.set_status("已登出并清除本地令牌。", "ok")
+            self.set_status("已登出并清除本地 Cookie 与令牌。", "ok")
             return
         if cmd == "/open":
             if not arg:
@@ -1708,7 +1733,7 @@ class SBApp:
             if (u_m or 0) > 0:
                 right_parts.append(f"{t.magenta}{BOLD}✉{u_m}私信{RESET}")
         else:
-            right_parts.append(f"{t.muted}访客模式（sb login 登录）{RESET}")
+            right_parts.append(f"{t.muted}访客模式（输入 /login 粘贴 cURL 登录）{RESET}")
 
         right_str = "  ".join(p for p in right_parts if p) + " "
         gap = max(1, cols - visible_width(brand) - visible_width(right_str))
@@ -1790,7 +1815,9 @@ class SBApp:
         frame.append(f" {lvl_col}{st_txt}{RESET}")
 
         # Input prompt row
-        if self.view == "post" and self.current_topic:
+        if self.awaiting_login_paste:
+            prompt_lbl = "登录cURL/Cookie> "
+        elif self.view == "post" and self.current_topic:
             prompt_lbl = "回复> "
         elif self.view == "dm" and self.current_dm:
             prompt_lbl = "私信> "
@@ -1800,7 +1827,9 @@ class SBApp:
         shown_in = truncate_display(self.input_buf, max_in_w) if display_width(self.input_buf) > max_in_w else self.input_buf
         placeholder = ""
         if not self.input_buf:
-            if self.view == "post":
+            if self.awaiting_login_paste:
+                ph_raw = "直接粘贴浏览器 Copy as cURL (bash) 或 Cookie，回车确认（Esc 取消）"
+            elif self.view == "post":
                 ph_raw = "输入回复回车发送，按 Tab 选楼层，或输入 / 命令..."
             elif self.view == "dm":
                 ph_raw = "输入私信内容回车发送，或 Esc 返回..."
@@ -2112,7 +2141,8 @@ class SBApp:
             self._handle_mouse_click(int(col), int(row))
             return
         if kind == "paste":
-            text = str(payload).replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+            text = re.sub(r"\\\r?\n", " ", str(payload))
+            text = text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
             if text:
                 self.input_buf = self.input_buf[: self.input_cursor] + text + self.input_buf[self.input_cursor :]
                 self.input_cursor += len(text)
@@ -2154,6 +2184,12 @@ class SBApp:
                 self.popup_sel = 0
             return
         if key == "ESC":
+            if self.awaiting_login_paste:
+                self.awaiting_login_paste = False
+                self.input_buf = ""
+                self.input_cursor = 0
+                self.set_status("已取消登录导入。", "info")
+                return
             if self.input_buf:
                 self.input_buf = ""
                 self.input_cursor = 0

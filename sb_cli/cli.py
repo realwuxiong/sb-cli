@@ -40,12 +40,14 @@ from sb_cli.config import (
     DEFAULT_REDIRECT_PORT,
     DEFAULT_SCOPES,
     clear_config,
+    extract_headers_from_curl,
     format_byte_size,
     get_config_path,
     get_log_path,
     get_total_log_bytes,
     load_config,
     load_list_cache,
+    mask_cookie,
     mask_secret,
     save_config,
     save_list_cache,
@@ -776,10 +778,62 @@ def cmd_checkin(args: argparse.Namespace) -> int:
     return 0
 
 
+def _import_cookie_from_text(cfg: Config, raw_text: str, *, timeout: int = 15) -> int:
+    cookie, ua = extract_headers_from_curl(raw_text)
+    if not cookie:
+        print(paint("错误: 未能从输入内容中提取到 Cookie，请确认复制了浏览器 `Copy as cURL (bash)` 或完整的 Cookie 字符串。", Style.RED), file=sys.stderr)
+        return 1
+    cfg.cookie = cookie
+    if ua:
+        cfg.user_agent = ua
+    path = save_config(cfg)
+    print(paint(f"✓ Cookie 已保存到 {path}", Style.GREEN))
+    client = SBClient(cfg, timeout=timeout)
+    st = client.check_login_status()
+    if st.logged_in and st.me:
+        me = st.me
+        pts = f" · 🫓 {me.points} 烧饼" if me.points is not None else ""
+        lv = f" Lv.{me.level}" if me.level is not None else ""
+        print(paint(f"✓ Cookie 验证成功！欢迎回来，{me.username} (UID {me.uid}){lv}{pts}", Style.GREEN, Style.BOLD))
+        return 0
+    print(paint(f"! Cookie 已保存，但登录校验未通过: {st.message}", Style.YELLOW))
+    return 1
+
+
+def _read_multiline_paste_prompt() -> str:
+    print(paint("导入烧饼论坛 (sb.sb) 浏览器 Cookie：", Style.BOLD, Style.CYAN))
+    print("  1. 在浏览器打开 https://sb.sb 并登录")
+    print("  2. 按 F12 -> Network -> 刷新页面 -> 右键任意 sb.sb 请求 -> Copy -> Copy as cURL (bash)")
+    print("  3. 将完整 cURL 命令（或 Cookie 字符串）粘贴到下方，空行或 Ctrl+D 结束：")
+    print("")
+    if not sys.stdin.isatty():
+        return sys.stdin.read()
+    lines: list[str] = []
+    while True:
+        try:
+            ln = input()
+        except EOFError:
+            break
+        if not ln.strip() and lines:
+            break
+        lines.append(ln)
+    return "\n".join(lines)
+
+
 def cmd_login(args: argparse.Namespace) -> int:
     cfg = load_config()
 
-    # Direct token mode (e.g. pre-issued Bearer token or API key)
+    # 1. Cookie / Copy-as-cURL mode (default when neither --client-id nor --token is passed)
+    if args.cookie:
+        return _import_cookie_from_text(cfg, args.cookie, timeout=args.timeout)
+    if args.curl or (not args.token and not args.client_id and not args.oidc):
+        raw = _read_multiline_paste_prompt()
+        if not raw.strip():
+            print(paint("已取消登录。（如需使用官方 OIDC 授权登录，请运行 `sb login --client-id <ClientID>`）", Style.YELLOW))
+            return 1
+        return _import_cookie_from_text(cfg, raw, timeout=args.timeout)
+
+    # 2. Direct token mode (e.g. pre-issued Bearer token or API key)
     if args.token:
         cfg.access_token = args.token.strip()
         cfg.refresh_token = ""
@@ -793,6 +847,7 @@ def cmd_login(args: argparse.Namespace) -> int:
         print(paint(f"Token 已保存，但校验未通过: {st.message}", Style.YELLOW))
         return 1
 
+    # 3. Official OIDC PKCE mode
     port = int(args.port or cfg.effective_redirect_port())
     redirect_uri = f"http://127.0.0.1:{port}/callback"
     client_id = (args.client_id or cfg.effective_client_id()).strip()
@@ -909,11 +964,12 @@ def cmd_logout(args: argparse.Namespace) -> int:
     cfg = load_config()
     if cfg.refresh_token:
         revoke_token(cfg=cfg, token=cfg.refresh_token)
+    cfg.cookie = ""
     cfg.access_token = ""
     cfg.refresh_token = ""
     cfg.token_expires_at = 0.0
     save_config(cfg)
-    print(paint("✓ 已登出并清除本地登录令牌。", Style.GREEN))
+    print(paint("✓ 已登出并清除本地 Cookie 与登录令牌。", Style.GREEN))
     return 0
 
 
@@ -973,11 +1029,21 @@ def cmd_config(args: argparse.Namespace) -> int:
         print(paint("✓ 已清除配置文件。" if removed else "配置文件不存在。", Style.GREEN))
         return 0
     cfg = load_config()
+    if action == "import-curl":
+        raw = _read_multiline_paste_prompt()
+        if not raw.strip():
+            print(paint("已取消导入。", Style.YELLOW))
+            return 1
+        return _import_cookie_from_text(cfg, raw, timeout=args.timeout)
     if action == "set":
         if args.base_url is not None:
             cfg.base_url = args.base_url.strip().rstrip("/") or DEFAULT_BASE_URL
         if args.proxy is not None:
             cfg.proxy = args.proxy.strip()
+        if args.cookie is not None:
+            cfg.cookie = args.cookie.strip()
+        if args.ua is not None:
+            cfg.user_agent = args.ua.strip()
         if args.client_id is not None:
             cfg.client_id = args.client_id.strip()
         if args.token is not None:
@@ -1000,6 +1066,9 @@ def cmd_config(args: argparse.Namespace) -> int:
     # show
     print(paint(f"配置文件: {get_config_path()}", Style.BOLD, Style.CYAN))
     print(f"  站点地址:   {cfg.effective_base_url()}")
+    print(f"  认证模式:   {cfg.auth_mode()}")
+    print(f"  Cookie:     {mask_cookie(cfg.effective_cookie())}")
+    print(f"  User-Agent: {cfg.effective_user_agent()[:72]}")
     print(f"  代理设置:   {cfg.effective_proxy() or '(未设置)'}")
     print(f"  Client ID:  {cfg.effective_client_id() or '(未设置)'}")
     print(f"  AccessTok:  {mask_secret(cfg.effective_token())}")
@@ -1215,8 +1284,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_chk.set_defaults(func=cmd_checkin)
 
     # login / logout
-    p_login = sub.add_parser("login", help="通过官方 OIDC + PKCE 授权登录")
-    p_login.add_argument("--client-id", default="", help="在 sb.sb「我的应用」创建的 Client ID")
+    p_login = sub.add_parser("login", help="导入浏览器 Cookie/cURL 登录（默认）或使用 OIDC PKCE 登录")
+    p_login.add_argument("--cookie", default="", help="直接传入浏览器 Cookie 或 Copy as cURL 文本")
+    p_login.add_argument("--curl", action="store_true", help="交互粘贴浏览器 Copy as cURL (bash)")
+    p_login.add_argument("--oidc", action="store_true", help="使用官方 OpenID Connect (PKCE) 授权登录")
+    p_login.add_argument("--client-id", default="", help="OIDC 应用 Client ID（https://sb.sb/settings/developer/）")
     p_login.add_argument("--client-secret", default="", help="机密客户端 Secret（公开客户端留空）")
     p_login.add_argument("--port", type=int, default=0, help=f"本地回调端口（默认 {DEFAULT_REDIRECT_PORT}）")
     p_login.add_argument("--scopes", default="", help="自定义 OIDC scopes")
@@ -1226,7 +1298,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_login.add_argument("--token", default="", help="直接设置 Bearer Token / API Key")
     p_login.set_defaults(func=cmd_login)
 
-    p_logout = sub.add_parser("logout", help="登出并撤销本地令牌")
+    p_logout = sub.add_parser("logout", help="登出并清除本地 Cookie 与令牌")
     p_logout.set_defaults(func=cmd_logout)
 
     # categories / forums
@@ -1242,13 +1314,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.set_defaults(func=cmd_watch)
 
     # config
-    p_cfg = sub.add_parser("config", help="查看、修改或清除本地配置")
+    p_cfg = sub.add_parser("config", help="查看、修改、导入 cURL/Cookie 或清除本地配置")
     cfg_sub = p_cfg.add_subparsers(dest="config_action")
     cfg_sub.add_parser("show", help="查看当前配置")
+    cfg_sub.add_parser("import-curl", help="从浏览器 Copy as cURL (bash) 导入 Cookie 与 User-Agent")
     cfg_sub.add_parser("clear", help="清除配置文件")
     p_cfg_set = cfg_sub.add_parser("set", help="修改配置项")
     p_cfg_set.add_argument("--base-url", default=None)
     p_cfg_set.add_argument("--proxy", default=None)
+    p_cfg_set.add_argument("--cookie", default=None)
+    p_cfg_set.add_argument("--ua", default=None)
     p_cfg_set.add_argument("--client-id", default=None)
     p_cfg_set.add_argument("--token", default=None)
     p_cfg_set.add_argument("--theme", choices=["auto", "light", "dark"], default=None)

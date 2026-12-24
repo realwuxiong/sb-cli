@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shlex
 import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
@@ -14,7 +16,10 @@ DEFAULT_BASE_URL = "https://sb.sb"
 DEFAULT_RSS_URL = "https://sb.sb/rss.xml"
 DEFAULT_REDIRECT_PORT = 18423
 DEFAULT_SCOPES = "openid profile api:read api:write api:messages offline_access"
-DEFAULT_USER_AGENT = "sb-cli/0.1.1 (+https://github.com/realwuxiong/sb-cli)"
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 MAX_TOTAL_LOG_BYTES = 20 * 1024 * 1024  # Hard cap (20 MiB) across all CLI logs
 
 
@@ -50,6 +55,8 @@ class Config:
     rss_url: str = DEFAULT_RSS_URL
     user_agent: str = DEFAULT_USER_AGENT
     proxy: str = ""
+    # Browser Cookie session (similar to nodeseek-cli import-curl)
+    cookie: str = ""
     # OIDC / Bearer token credentials
     client_id: str = ""
     client_secret: str = ""
@@ -90,14 +97,32 @@ class Config:
     def effective_client_id(self) -> str:
         return os.environ.get("SB_CLIENT_ID", "").strip() or self.client_id.strip()
 
+    def effective_cookie(self) -> str:
+        return os.environ.get("SB_COOKIE", "").strip() or self.cookie.strip()
+
     def effective_token(self) -> str:
         return os.environ.get("SB_TOKEN", "").strip() or self.access_token.strip()
 
     def has_env_token(self) -> bool:
         return bool(os.environ.get("SB_TOKEN", "").strip())
 
-    def has_auth(self) -> bool:
+    def has_bearer_auth(self) -> bool:
         return bool(self.effective_token() or self.refresh_token.strip())
+
+    def has_cookie_auth(self) -> bool:
+        return bool(self.effective_cookie())
+
+    def has_auth(self) -> bool:
+        return self.has_bearer_auth() or self.has_cookie_auth()
+
+    def auth_mode(self) -> str:
+        if self.has_bearer_auth() and self.has_cookie_auth():
+            return "both"
+        if self.has_bearer_auth():
+            return "oidc"
+        if self.has_cookie_auth():
+            return "cookie"
+        return "none"
 
     def token_is_expiring(self, margin_seconds: int = 45) -> bool:
         if self.has_env_token():
@@ -198,6 +223,7 @@ def load_config(path: Path | None = None) -> Config:
         rss_url=str(data.get("rss_url", DEFAULT_RSS_URL) or DEFAULT_RSS_URL),
         user_agent=str(data.get("user_agent", DEFAULT_USER_AGENT) or DEFAULT_USER_AGENT),
         proxy=str(data.get("proxy", "") or ""),
+        cookie=str(data.get("cookie", "") or ""),
         client_id=str(data.get("client_id", "") or ""),
         client_secret=str(data.get("client_secret", "") or ""),
         redirect_port=raw_port,
@@ -241,6 +267,107 @@ def mask_secret(value: str) -> str:
     if len(raw) <= 10:
         return raw[:2] + "***"
     return f"{raw[:6]}...{raw[-4:]}"
+
+
+def parse_cookie_map(cookie_str: str) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for part in (cookie_str or "").split(";"):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        key, val = part.split("=", 1)
+        k = key.strip()
+        if k:
+            result[k] = val.strip()
+    return result
+
+
+def merge_cookie_header(existing_cookie: str, set_cookie_headers: list[str]) -> str:
+    """Merge response Set-Cookie headers (e.g. __Host-bbs_csrf) into an existing Cookie string."""
+    cmap = parse_cookie_map(existing_cookie)
+    for sc in set_cookie_headers:
+        first = sc.split(";", 1)[0].strip()
+        if "=" not in first:
+            continue
+        k, v = first.split("=", 1)
+        k = k.strip()
+        if k:
+            cmap[k] = v.strip()
+    return "; ".join(f"{k}={v}" for k, v in cmap.items())
+
+
+def mask_cookie(cookie_str: str) -> str:
+    if not (cookie_str or "").strip():
+        return "(未设置)"
+    pairs = []
+    for key, val in parse_cookie_map(cookie_str).items():
+        if len(val) <= 8:
+            masked = val[:2] + "***"
+        else:
+            masked = f"{val[:4]}...{val[-4:]}"
+        pairs.append(f"{key}={masked}")
+    return "; ".join(pairs) if pairs else "(格式异常)"
+
+
+def extract_headers_from_curl(curl_text: str) -> tuple[str, str]:
+    """Extract (cookie, user_agent) from a browser 'Copy as cURL' command or raw Cookie."""
+    raw = (curl_text or "").strip()
+    if not raw:
+        return "", ""
+    # Join shell line continuations
+    normalized = re.sub(r"\\\r?\n", " ", raw).strip()
+    # If user pasted raw Cookie string directly (no curl command prefix)
+    if not re.match(r"^curl(?:\.exe)?\b", normalized, re.I) and "=" in normalized and " -H " not in normalized and " --header " not in normalized:
+        cleaned = re.sub(r"^cookie\s*:\s*", "", normalized, flags=re.I).strip().strip("\"'")
+        if "=" in cleaned:
+            return cleaned, ""
+
+    try:
+        tokens = shlex.split(normalized)
+    except ValueError:
+        tokens = []
+
+    cookie = ""
+    user_agent = ""
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("-H", "--header") and i + 1 < len(tokens):
+            header = tokens[i + 1]
+            if ":" in header:
+                name, value = header.split(":", 1)
+                low = name.strip().lower()
+                val = value.strip()
+                if low == "cookie" and val:
+                    cookie = val
+                elif low == "user-agent" and val:
+                    user_agent = val
+            i += 2
+            continue
+        if tok in ("-b", "--cookie") and i + 1 < len(tokens):
+            val = tokens[i + 1].strip()
+            if val:
+                cookie = val
+            i += 2
+            continue
+        if tok in ("-A", "--user-agent") and i + 1 < len(tokens):
+            val = tokens[i + 1].strip()
+            if val:
+                user_agent = val
+            i += 2
+            continue
+        i += 1
+
+    if not cookie:
+        m = re.search(r"""(?:cookie|-b)\s*[:= ]\s*["']?([^"'\r\n]+)["']?""", normalized, re.I)
+        if m and "=" in m.group(1):
+            cookie = m.group(1).strip()
+    if not user_agent:
+        m = re.search(r"""user-agent\s*:\s*([^"'\r\n]+)""", normalized, re.I)
+        if m:
+            user_agent = m.group(1).strip()
+
+    return cookie, user_agent
 
 
 def _trim_log_file_to_bytes(path: Path, max_bytes: int) -> None:

@@ -90,16 +90,20 @@ sb
 | `/update [now]` | 检查版本更新或立即升级 |
 | `/back` / `/home` / `/help` / `/exit` | 返回 / 首页 / 帮助 / 退出 |
 
-### 2. 官方 OIDC 授权登录（发帖、回复、搜索、通知、私信）
+### 2. 登录配置（支持浏览器 Cookie / Copy as cURL，也支持官方 OIDC）
 
-> **账号前提**（烧饼论坛《开发者条款》要求）：需完成**邮箱验证**、**注册满 30 天**、等级达到 **Lv.3** 且未被禁言禁访。
+#### 方式一：浏览器 Cookie / Copy as cURL（推荐，和 nodeseek-cli 相同，无账号等级/注册天数限制）
 
-1. 在浏览器登录 `https://sb.sb` 后，直接访问开发者应用页面：**`https://sb.sb/settings/developer/`**（或点击右上角头像进入 **个人设置 → 开发者应用**）。
-2. 创建新应用（未审核应用即可供开发者本人及最多 10 名测试用户立即使用，无需等待审核），勾选同意《开发者条款》。
-3. 应用类型选择 **公开客户端（Public，无 Secret，使用 PKCE）**。
-4. 回调地址填写：`http://127.0.0.1:18423/callback`（也可通过 `--port` 指定其他端口）。
-5. 论坛接口权限勾选 `api:read`、`api:write`（如需读写私信请同时勾选 `api:messages`）。
-6. 在终端执行登录（后续可在 `https://sb.sb/settings/developer/apps/` 随时撤销授权）：
+1. 在浏览器打开 `https://sb.sb` 并登录。
+2. 按 `F12` 打开开发者工具 -> `Network`，刷新页面，右键任意 `sb.sb` 请求 -> **Copy -> Copy as cURL (bash)**。
+3. 在 `sb` 全屏交互界面中输入 `/login`，直接粘贴（支持多行粘贴）后按 `Enter`，即可自动提取 Cookie 和 User-Agent 并立即刷新顶部登录状态。
+   （也可以在终端直接运行 `sb login` 或 `sb config import-curl` 导入。）
+
+#### 方式二：官方 OIDC + PKCE 授权登录（可选，需账号已验证邮箱、注册满 30 天且 ≥ Lv.3）
+
+1. 登录后直接访问 **`https://sb.sb/settings/developer/`**（个人设置 → 开发者应用），创建**公开客户端（Public）**，勾选同意《开发者条款》。
+2. 回调地址填写：`http://127.0.0.1:18423/callback`（也可通过 `--port` 指定其他端口），权限勾选 `api:read`、`api:write`（需要私信再勾 `api:messages`）。
+3. 在终端执行登录（后续可在 `https://sb.sb/settings/developer/apps/` 随时撤销授权）：
 
 ```bash
 sb login --client-id <你的ClientID>            # 本机浏览器自动回调登录
