@@ -506,12 +506,21 @@ class _TerminalInput:
                 btn = int(parts[0])
                 col = int(parts[1]) if len(parts) > 1 else 1
                 row = int(parts[2]) if len(parts) > 2 else 1
-                if btn == 64:
-                    return ("key", "WHEEL_UP")
-                if btn == 65:
-                    return ("key", "WHEEL_DOWN")
+                # Wheel events (bit 64 set): low 2 bits encode up(0)/down(1)/left(2)/right(3)
+                if btn & 64:
+                    wheel_dir = btn & 3
+                    if wheel_dir == 0:
+                        return ("key", "WHEEL_UP")
+                    if wheel_dir == 1:
+                        return ("key", "WHEEL_DOWN")
+                    if wheel_dir == 2:
+                        return ("key", "WHEEL_LEFT")
+                    if wheel_dir == 3:
+                        return ("key", "WHEEL_RIGHT")
                 if is_press and (btn & 0x63) == 0:
                     return ("mouse_click", (col, row))
+                if is_press and (btn & 0x63) == 2:
+                    return ("mouse_right_click", (col, row))
             except Exception:
                 return None
             return None
@@ -643,6 +652,9 @@ class SBApp:
 
         # Terminal & click state
         self._click_regions: list[_ClickRegion] = []
+        self._last_click_topic: tuple[int, float] = (-1, 0.0)
+        self._last_click_notify: tuple[int, float] = (-1, 0.0)
+        self._post_line_actions: list[tuple[str, Any] | None] = []
         self._orig_termios: Any = None
         self._initial_topic = initial_topic
 
@@ -1610,10 +1622,16 @@ class SBApp:
     def _build_post_rendered_lines(self, width: int) -> list[RenderedLine]:
         d = self.current_topic
         if not d:
+            self._post_line_actions = []
             return []
         t = self.theme
         pal = self._md_palette()
         out: list[RenderedLine] = []
+        actions: list[tuple[str, Any] | None] = []
+
+        def _add(rl: RenderedLine, act: tuple[str, Any] | None = None) -> None:
+            out.append(rl)
+            actions.append(act)
 
         f_lbl = forum_short(d.forum_slug, d.forum_name)
         badges: list[str] = []
@@ -1626,17 +1644,17 @@ class SBApp:
         if d.closed:
             badges.append(f"{t.muted}[锁]{RESET}")
         b_str = (" ".join(badges) + " ") if badges else ""
-        out.append(RenderedLine(f"{t.forum_color(d.forum_slug)}{BOLD}[{f_lbl}]{RESET} {b_str}{BOLD}{d.title}{RESET}"))
+        _add(RenderedLine(f"{t.forum_color(d.forum_slug)}{BOLD}[{f_lbl}]{RESET} {b_str}{BOLD}{d.title}{RESET}"))
 
         lv = f" Lv.{d.author.level}" if d.author.level is not None else ""
-        bm = f" ★已藏" if d.bookmarked else ""
+        bm = " ★已藏" if d.bookmarked else ""
         vote_s = f" 👍{d.like_count}"
         meta = (
             f"{t.green}{d.author.username}{RESET}{t.muted}{lv} (UID {d.author.uid}) · "
             f"{format_abs_time(d.created_ts, d.created_at)} · "
             f"阅 {d.view_count} · 回 {d.reply_count}{vote_s}{bm} · {d.layout}{RESET}"
         )
-        out.append(RenderedLine(meta))
+        _add(RenderedLine(meta), ("open_user", d.author.uid) if d.author.uid else None)
         if d.listing:
             lst = d.listing
             l_txt = "  ".join(
@@ -1645,25 +1663,28 @@ class SBApp:
                 if x
             )
             if l_txt:
-                out.append(RenderedLine(f"{t.yellow}{BOLD}[集市信息卡] {l_txt}{RESET}"))
+                _add(RenderedLine(f"{t.yellow}{BOLD}[集市信息卡] {l_txt}{RESET}"))
 
-        out.append(RenderedLine(f"{t.divider}{'═' * max(20, width - 2)}{RESET}"))
-        out.extend(render_markdown_lines(d.body_md or "（无正文）", max(30, width - 2), palette=pal, indent="  ", images=d.images))
+        _add(RenderedLine(f"{t.divider}{'═' * max(20, width - 2)}{RESET}"))
+        for rl in render_markdown_lines(d.body_md or "（无正文）", max(30, width - 2), palette=pal, indent="  ", images=d.images):
+            _add(rl, ("preview_image", rl.image.index) if rl.image else None)
 
         def _append_reply(r: ReplyItem, badge: str = "") -> None:
-            out.append(RenderedLine(f"{t.divider}  {'─' * max(16, width - 4)}{RESET}"))
+            _add(RenderedLine(f"{t.divider}  {'─' * max(16, width - 4)}{RESET}"))
             op_s = f" {t.magenta}[楼主]{RESET}" if r.is_op else ""
             lit_s = f" {t.yellow}💡{r.light_count}{RESET}" if r.light_count > 0 else ""
             dev_s = f" {t.muted}来自 {r.device}{RESET}" if r.device else ""
             bdg = f" {t.yellow}{BOLD}{badge}{RESET}" if badge else ""
             ts = format_relative_time(r.created_ts, r.created_at[:16])
-            out.append(
+            _add(
                 RenderedLine(
                     f"  {t.magenta}{BOLD}#{r.no}{RESET}{bdg} {t.green}{BOLD}{r.author.username}{RESET}{op_s} "
                     f"{t.muted}{ts}{RESET}{lit_s}{dev_s}"
-                )
+                ),
+                ("select_floor", (r.no, r.author.username)),
             )
-            out.extend(render_markdown_lines(r.body_md or "", max(30, width - 2), palette=pal, indent="    ", images=r.images))
+            for rl in render_markdown_lines(r.body_md or "", max(30, width - 2), palette=pal, indent="    ", images=r.images):
+                _add(rl, ("preview_image", rl.image.index) if rl.image else None)
             if r.box and r.box.replies:
                 for sr in r.box.replies:
                     to_s = f" → {t.accent}{sr.to_user.username}{RESET}" if sr.to_user else ""
@@ -1671,35 +1692,39 @@ class SBApp:
                     s_lit = f" {t.yellow}💡{sr.light_count}{RESET}" if sr.light_count else ""
                     s_body = " ".join((sr.body_md or "").splitlines()).strip()
                     line = f"      {t.divider}│{RESET} {t.magenta}#{sr.no}{RESET} {t.green}{sr.author.username}{RESET}{s_op}{to_s}: {s_body}{s_lit}"
-                    out.append(RenderedLine(line))
+                    _add(RenderedLine(line), ("select_floor", (sr.no, sr.author.username)))
                 if r.box.total > len(r.box.replies):
                     more = r.box.total - len(r.box.replies)
-                    out.append(RenderedLine(f"      {t.muted}└─ 还有 {more} 条楼中楼（输入 /floor {r.no} 展开）{RESET}"))
+                    _add(
+                        RenderedLine(f"      {t.muted}└─ 还有 {more} 条楼中楼（点击或输入 /floor {r.no} 展开）{RESET}"),
+                        ("open_floor", r.no),
+                    )
 
         if d.pinned_replies and not self.post_only_op:
-            out.append(RenderedLine(""))
-            out.append(RenderedLine(f"{t.yellow}{BOLD}── 置顶回帖 ──{RESET}"))
+            _add(RenderedLine(""))
+            _add(RenderedLine(f"{t.yellow}{BOLD}── 置顶回帖 ──{RESET}"))
             for pr in d.pinned_replies:
                 _append_reply(pr, "[置顶]")
 
         if d.top_lit and not self.post_only_op:
-            out.append(RenderedLine(""))
-            out.append(RenderedLine(f"{t.yellow}{BOLD}── 亮了的回帖 ──{RESET}"))
+            _add(RenderedLine(""))
+            _add(RenderedLine(f"{t.yellow}{BOLD}── 亮了的回帖 ──{RESET}"))
             for lr in d.top_lit[:4]:
                 _append_reply(lr, "[亮了]")
 
         replies = [r for r in d.replies if (not self.post_only_op or r.is_op)]
-        out.append(RenderedLine(""))
+        _add(RenderedLine(""))
         hdr = f"── 只看楼主 ({len(replies)} 条) ──" if self.post_only_op else f"── 回复区（第 {self.post_page_idx + 1} 页 · 共 {d.reply_count} 条）──"
-        out.append(RenderedLine(f"{t.accent}{BOLD}{hdr}{RESET}"))
+        _add(RenderedLine(f"{t.accent}{BOLD}{hdr}{RESET}"))
         if not replies:
-            out.append(RenderedLine(f"  {t.muted}（本页暂无符合条件的回复）{RESET}"))
+            _add(RenderedLine(f"  {t.muted}（本页暂无符合条件的回复）{RESET}"))
         else:
             for r in replies:
                 _append_reply(r)
         if d.images:
-            out.append(RenderedLine(""))
-            out.append(RenderedLine(f"{t.muted}含 {len(d.images)} 张图片（输入 /image 1 原生高清预览）{RESET}"))
+            _add(RenderedLine(""))
+            _add(RenderedLine(f"{t.muted}含 {len(d.images)} 张图片（点击此处或输入 /image 1 原生高清预览）{RESET}"), ("preview_image", 1))
+        self._post_line_actions = actions
         return out
 
     def render(self) -> None:
@@ -1712,44 +1737,65 @@ class SBApp:
         # Use explicit 1-based cursor positioning per row + disable autowrap during frame draw
         frame: list[str] = []
 
-        # Row 1: Top bar
-        brand = f"{t.accent}{BOLD} 🫓 烧饼论坛 sb.sb {RESET}{t.muted}v{__version__}{RESET}"
+        # Row 1: Top bar (clickable brand/back, login/points, notifications, DM)
+        left_tag = " [← 返回] " if self.view != "list" else ""
+        brand = (
+            f"{t.yellow}{BOLD}{left_tag}{RESET}"
+            f"{t.accent}{BOLD} 🫓 烧饼论坛 sb.sb {RESET}{t.muted}v{__version__}{RESET}"
+        )
+        brand_w = visible_width(brand)
+        self._click_regions.append(_ClickRegion(1, 1, max(1, brand_w), "header_back"))
+
         with self._bg_lock:
             st = self.login_status
             u_n = self.unread_notifications
             u_m = self.unread_messages
             u_inf = self.update_info
 
-        right_parts: list[str] = []
+        right_items: list[tuple[str, str, Any]] = []  # (styled_text, action, payload)
         if u_inf and u_inf.has_update:
-            right_parts.append(f"{t.yellow}[有更新 /update]{RESET}")
+            right_items.append((f"{t.yellow}[有更新]{RESET}", "cmd", "/update"))
         if st.logged_in and st.me:
             me = st.me
             lv_s = f"Lv.{me.level}" if me.level is not None else ""
             pts_s = f"🫓{me.points}" if me.points is not None else ""
-            right_parts.append(f"{t.green}{BOLD}{me.username}{RESET} {t.accent}{lv_s}{RESET} {t.yellow}{pts_s}{RESET}")
-            if u_n > 0:
-                right_parts.append(f"{t.red}{BOLD}🔔{u_n}未读{RESET}")
-            if (u_m or 0) > 0:
-                right_parts.append(f"{t.magenta}{BOLD}✉{u_m}私信{RESET}")
+            right_items.append((f"{t.green}{BOLD}{me.username}{RESET} {t.accent}{lv_s}{RESET} {t.yellow}{pts_s}{RESET}", "cmd", "/points"))
+            notif_lbl = f"{t.red}{BOLD}🔔{u_n}未读{RESET}" if u_n > 0 else f"{t.muted}🔔通知{RESET}"
+            right_items.append((notif_lbl, "notify", "all"))
+            dm_lbl = f"{t.magenta}{BOLD}✉{u_m}私信{RESET}" if (u_m or 0) > 0 else f"{t.muted}✉私信{RESET}"
+            right_items.append((dm_lbl, "notify", "dm"))
         else:
-            right_parts.append(f"{t.muted}访客模式（输入 /login 粘贴 cURL 登录）{RESET}")
+            right_items.append((f"{t.yellow}[点击登录 /login]{RESET}", "cmd", "/login"))
 
-        right_str = "  ".join(p for p in right_parts if p) + " "
-        gap = max(1, cols - visible_width(brand) - visible_width(right_str))
+        right_str = "  ".join(p[0] for p in right_items) + " "
+        gap = max(1, cols - brand_w - visible_width(right_str))
         frame.append(f"{brand}{' ' * gap}{right_str}")
-        if st.logged_in:
-            r_vis = visible_width(right_str)
-            self._click_regions.append(_ClickRegion(1, max(1, cols - r_vis), cols, "notify"))
+        r_col = brand_w + gap + 1
+        for styled_txt, act, pld in right_items:
+            w_item = visible_width(styled_txt)
+            self._click_regions.append(_ClickRegion(1, r_col, r_col + max(1, w_item) - 1, act, pld))
+            r_col += w_item + 2
 
-        # Row 2: Tab bar (list view) or breadcrumb/context bar
+        # Row 2: Clickable Tab bar (list view) or Clickable Action Toolbar (other views)
         if self.view == "list":
+            sort_btn = f"[{sort_label(self.sort_by)}]"
+            prev_btn = "[‹上页]" if self.list_page_idx > 0 else ""
+            next_btn = "[下页›]" if self.list_next_cursor else ""
+            right_ctrl_items: list[tuple[str, str, Any]] = [(f"{t.accent}{sort_btn}{RESET}", "cmd", "/sort")]
+            if prev_btn:
+                right_ctrl_items.append((f"{t.blue}{prev_btn}{RESET}", "cmd", "/prev"))
+            if next_btn:
+                right_ctrl_items.append((f"{t.blue}{next_btn}{RESET}", "cmd", "/next"))
+            right_ctrl_str = " ".join(x[0] for x in right_ctrl_items) + " "
+            right_ctrl_w = visible_width(right_ctrl_str)
+            max_tab_col = max(20, cols - right_ctrl_w - 2)
+
             tab_line = " "
             cur_col = 2
             for idx, tab in enumerate(TUI_TABS):
                 lbl = f" {tab.label} "
                 lw = display_width(lbl)
-                if cur_col + lw >= cols - 1:
+                if cur_col + lw > max_tab_col:
                     break
                 if idx == self.tab_idx and not self.special_mode:
                     tab_line += f"{t.tab_active}{lbl}{RESET}"
@@ -1757,19 +1803,65 @@ class SBApp:
                     tab_line += f"{t.muted}{lbl}{RESET}"
                 self._click_regions.append(_ClickRegion(2, cur_col, cur_col + lw - 1, "tab", idx))
                 cur_col += lw
-            frame.append(tab_line)
+
+            pad_mid = max(1, cols - visible_width(tab_line) - right_ctrl_w)
+            frame.append(f"{tab_line}{' ' * pad_mid}{right_ctrl_str}")
+            rc_col = visible_width(tab_line) + pad_mid + 1
+            for styled_txt, act, pld in right_ctrl_items:
+                w_it = visible_width(styled_txt)
+                self._click_regions.append(_ClickRegion(2, rc_col, rc_col + max(1, w_it) - 1, act, pld))
+                rc_col += w_it + 1
+        elif self.view == "post" and self.current_topic:
+            btns: list[tuple[str, str, Any]] = [
+                (f"{t.yellow}[←返回]{RESET}", "header_back", None),
+                (f"{t.tab_active if self.post_only_op else t.muted}[只看楼主]{RESET}", "cmd", "/op"),
+                (f"{t.accent}[布局:{self.post_layout}]{RESET}", "cmd", "/layout"),
+                (f"{t.accent}[顺序:{'倒' if self.post_order == 'desc' else '正'}]{RESET}", "cmd", "/order"),
+                (f"{t.green}[👍支持]{RESET}", "cmd", "/vote up"),
+                (f"{t.yellow}[{'★已藏' if self.current_topic.bookmarked else '☆收藏'}]{RESET}", "cmd", "/bookmark"),
+            ]
+            if self.post_page_idx > 0:
+                btns.append((f"{t.blue}[‹上页]{RESET}", "cmd", "/prev"))
+            if self.current_topic.next_cursor:
+                btns.append((f"{t.blue}[下页›]{RESET}", "cmd", "/next"))
+            bar = " "
+            c_pos = 2
+            for styled_txt, act, pld in btns:
+                w_it = visible_width(styled_txt)
+                if c_pos + w_it >= cols:
+                    break
+                bar += styled_txt + " "
+                self._click_regions.append(_ClickRegion(2, c_pos, c_pos + max(1, w_it) - 1, act, pld))
+                c_pos += w_it + 1
+            bar += f"{t.muted}· 滚轮滚动 · 点楼层回复 · 右键返回{RESET}"
+            frame.append(bar)
+        elif self.view == "notify":
+            btns = [
+                (f"{t.yellow}[←返回]{RESET}", "header_back", None),
+                (f"{t.green}[✓全部已读]{RESET}", "cmd", "/notify read"),
+                (f"{t.accent}[刷新]{RESET}", "cmd", "/refresh"),
+            ]
+            bar = " "
+            c_pos = 2
+            for styled_txt, act, pld in btns:
+                w_it = visible_width(styled_txt)
+                bar += styled_txt + " "
+                self._click_regions.append(_ClickRegion(2, c_pos, c_pos + max(1, w_it) - 1, act, pld))
+                c_pos += w_it + 1
+            bar += f"{t.muted}· 点击标签切换分类 · 双击打开 · 右键返回{RESET}"
+            frame.append(bar)
         else:
             ctx_map = {
-                "post": " 帖子详情 · ←/→ 翻页 · Tab 选楼层回复 · /op 只看楼主 · /layout 切布局 · Esc 返回",
-                "floor": " 楼中楼展开 · ↑/↓ 滚动 · Esc 返回帖子",
-                "user": " 用户主页 · ←/→ 切换主题/回帖 · Esc 返回",
-                "notify": " 通知中心 · ←/→ 切换分类/私信 · Enter 打开 · /notify read 全部已读 · Esc 返回",
-                "dm": " 私信对话 · 直接输入回车发送 · Esc 返回",
-                "points": " 烧饼明细 · ↑/↓ 滚动 · Esc 返回",
-                "help": " 帮助与快捷键 · ↑/↓ 滚动 · Esc 返回",
+                "floor": "楼中楼展开 · 滚轮/↑↓ 滚动 · 右键/Esc 返回",
+                "user": "用户主页 · 点击[主题/回帖]切换 · 右键/Esc 返回",
+                "dm": "私信对话 · 直接输入回车发送 · 滚轮滚动 · 右键/Esc 返回",
+                "points": "烧饼明细 · 滚轮/↑↓ 滚动 · 右键/Esc 返回",
+                "help": "帮助与快捷键 · 滚轮/↑↓ 滚动 · 右键/Esc 返回",
             }
-            ctx = truncate_display(ctx_map.get(self.view, ""), cols - 2)
-            frame.append(f"{t.muted}{ctx}{RESET}")
+            back_pill = f"{t.yellow}[←返回]{RESET}"
+            self._click_regions.append(_ClickRegion(2, 2, 2 + visible_width(back_pill) - 1, "header_back"))
+            ctx = truncate_display(ctx_map.get(self.view, ""), max(10, cols - 12))
+            frame.append(f" {back_pill} {t.muted}{ctx}{RESET}")
 
         # Row 3: Top divider
         frame.append(f"{t.divider}{'─' * cols}{RESET}")
@@ -1862,7 +1954,14 @@ class SBApp:
             self._post_lines_cache = all_lines
             max_scroll = max(0, len(all_lines) - height)
             self.post_scroll = max(0, min(self.post_scroll, max_scroll))
-            return [rl.text for rl in all_lines[self.post_scroll : self.post_scroll + height]]
+            visible = all_lines[self.post_scroll : self.post_scroll + height]
+            for offset in range(len(visible)):
+                line_idx = self.post_scroll + offset
+                if 0 <= line_idx < len(self._post_line_actions):
+                    act_entry = self._post_line_actions[line_idx]
+                    if act_entry is not None:
+                        self._click_regions.append(_ClickRegion(4 + offset, 1, cols, act_entry[0], act_entry[1]))
+            return [rl.text for rl in visible]
         if self.view == "floor":
             return self._render_floor_body(cols, height)
         if self.view == "user":
@@ -1904,6 +2003,10 @@ class SBApp:
             item = self.topics[idx]
             row_num = 4 + offset
             self._click_regions.append(_ClickRegion(row_num, 1, cols, "topic", idx))
+            if item.author.uid:
+                auth_c1 = 1 + idx_w + 1 + cat_w + 1 + title_w + 1 + stats_w + 2
+                auth_c2 = auth_c1 + author_w - 1
+                self._click_regions.append(_ClickRegion(row_num, auth_c1, auth_c2, "open_user", item.author.uid))
 
             f_lbl = forum_short(item.forum_slug, item.forum_name)
             rel_t = format_relative_time(item.active_ts, item.created_at[:10])
@@ -1987,32 +2090,52 @@ class SBApp:
             lines.append(f" {t.muted}{stats}{RESET}")
         t_lbl = f"{t.tab_active} 主题({len(self.user_topics)}) {RESET}" if self.user_tab == "topics" else f"{t.muted} 主题({len(self.user_topics)}) {RESET}"
         r_lbl = f"{t.tab_active} 回帖({len(self.user_replies)}) {RESET}" if self.user_tab == "replies" else f"{t.muted} 回帖({len(self.user_replies)}) {RESET}"
+        tab_line_idx = len(lines)
         lines.append(f" {t_lbl}  {r_lbl}")
         lines.append(f" {t.divider}{'─' * max(20, cols - 2)}{RESET}")
 
+        item_actions: dict[int, tuple[str, Any]] = {}
         if self.user_tab == "topics":
             for it in self.user_topics:
                 ts = format_relative_time(it.active_ts, it.created_at[:10])
+                item_actions[len(lines)] = ("open_topic", it.topic_id)
                 lines.append(f"  {t.accent}[{forum_short(it.forum_slug, it.forum_name)}]{RESET} {truncate_display(it.title, cols - 26)} {t.muted}#{it.topic_id} {ts}{RESET}")
         else:
             for r in self.user_replies:
                 ts = format_relative_time(r.created_ts, r.created_at[:16])
+                item_actions[len(lines)] = ("open_topic_reply", (r.topic_id, r.no))
                 lines.append(f"  {t.magenta}#{r.no}{RESET} {BOLD}{truncate_display(r.topic_title, cols - 24)}{RESET} {t.muted}(#{r.topic_id}) {ts}{RESET}")
+                item_actions[len(lines)] = ("open_topic_reply", (r.topic_id, r.no))
                 lines.append(f"    {t.muted}{truncate_display(' '.join(r.excerpt.splitlines()), cols - 6)}{RESET}")
 
         max_s = max(0, len(lines) - height)
         self.user_scroll = max(0, min(self.user_scroll, max_s))
+        # Register click regions for visible user tabs & topic/reply rows
+        if self.user_scroll <= tab_line_idx < self.user_scroll + height:
+            r_row = 4 + (tab_line_idx - self.user_scroll)
+            tw = visible_width(t_lbl)
+            rw = visible_width(r_lbl)
+            self._click_regions.append(_ClickRegion(r_row, 2, 2 + tw - 1, "user_tab", "topics"))
+            self._click_regions.append(_ClickRegion(r_row, 2 + tw + 2, 2 + tw + 2 + rw - 1, "user_tab", "replies"))
+        for li, (act, pld) in item_actions.items():
+            if self.user_scroll <= li < self.user_scroll + height:
+                self._click_regions.append(_ClickRegion(4 + (li - self.user_scroll), 1, cols, act, pld))
         return lines[self.user_scroll : self.user_scroll + height]
 
     def _render_notify_body(self, cols: int, height: int) -> list[str]:
         t = self.theme
         tabs = [("all", "全部"), ("reply", "回复"), ("mention", "提及"), ("like", "支持"), ("light", "点亮"), ("points", "奖励"), ("system", "通知"), ("dm", "私信")]
         tab_bar = " "
+        tc = 2
         for k, lbl in tabs:
+            pill = f" {lbl} "
+            pw = display_width(pill)
             if k == self.notify_tab:
-                tab_bar += f"{t.tab_active} {lbl} {RESET}"
+                tab_bar += f"{t.tab_active}{pill}{RESET}"
             else:
-                tab_bar += f"{t.muted} {lbl} {RESET}"
+                tab_bar += f"{t.muted}{pill}{RESET}"
+            self._click_regions.append(_ClickRegion(4, tc, tc + pw - 1, "notify_tab", k))
+            tc += pw
         lines: list[str] = [tab_bar, f" {t.divider}{'─' * max(20, cols - 2)}{RESET}"]
 
         avail = max(1, height - 2)
@@ -2026,8 +2149,9 @@ class SBApp:
                 self.notify_scroll = self.notify_sel
             elif self.notify_sel >= self.notify_scroll + avail:
                 self.notify_scroll = self.notify_sel - avail + 1
-            for i in range(self.notify_scroll, min(len(items), self.notify_scroll + avail)):
+            for offset, i in enumerate(range(self.notify_scroll, min(len(items), self.notify_scroll + avail))):
                 c = items[i]
+                self._click_regions.append(_ClickRegion(6 + offset, 1, cols, "notify_item", i))
                 who = c.other.username if c.other else "已注销"
                 u_s = f"[{c.unread}未读] " if c.unread else ""
                 prev = truncate_display(c.preview.replace("\n", " "), max(16, cols - 30))
@@ -2048,8 +2172,9 @@ class SBApp:
             self.notify_scroll = self.notify_sel
         elif self.notify_sel >= self.notify_scroll + avail:
             self.notify_scroll = self.notify_sel - avail + 1
-        for i in range(self.notify_scroll, min(len(n_items), self.notify_scroll + avail)):
+        for offset, i in enumerate(range(self.notify_scroll, min(len(n_items), self.notify_scroll + avail))):
             n = n_items[i]
+            self._click_regions.append(_ClickRegion(6 + offset, 1, cols, "notify_item", i))
             dot = "●" if not n.read else "○"
             who = n.sender.username if n.sender else "系统"
             summary = n.topic_title or " ".join((n.content_md or n.content).splitlines())
@@ -2139,6 +2264,12 @@ class SBApp:
         if kind == "mouse_click":
             col, row = payload
             self._handle_mouse_click(int(col), int(row))
+            return
+        if kind == "mouse_right_click":
+            if self.view != "list":
+                self._go_back()
+            else:
+                self._execute_slash("/refresh")
             return
         if kind == "paste":
             text = re.sub(r"\\\r?\n", " ", str(payload))
@@ -2231,10 +2362,11 @@ class SBApp:
                 self.popup_sel = 0
             return
         if key in ("UP", "WHEEL_UP"):
+            step = 3 if key == "WHEEL_UP" else 1
             if popup_cmds and key == "UP":
                 self.popup_sel = (self.popup_sel - 1) % len(popup_cmds)
             elif self.view == "list":
-                self.list_sel = max(0, self.list_sel - 1)
+                self.list_sel = max(0, self.list_sel - step)
             elif self.view == "post":
                 self.post_scroll = max(0, self.post_scroll - 3)
             elif self.view == "floor":
@@ -2242,7 +2374,7 @@ class SBApp:
             elif self.view == "user":
                 self.user_scroll = max(0, self.user_scroll - 3)
             elif self.view == "notify":
-                self.notify_sel = max(0, self.notify_sel - 1)
+                self.notify_sel = max(0, self.notify_sel - step)
             elif self.view == "dm":
                 self.dm_scroll = max(0, self.dm_scroll - 3)
             elif self.view == "points":
@@ -2251,11 +2383,12 @@ class SBApp:
                 self.help_scroll = max(0, self.help_scroll - 3)
             return
         if key in ("DOWN", "WHEEL_DOWN"):
+            step = 3 if key == "WHEEL_DOWN" else 1
             if popup_cmds and key == "DOWN":
                 self.popup_sel = (self.popup_sel + 1) % len(popup_cmds)
             elif self.view == "list":
                 if self.topics:
-                    self.list_sel = min(len(self.topics) - 1, self.list_sel + 1)
+                    self.list_sel = min(len(self.topics) - 1, self.list_sel + step)
             elif self.view == "post":
                 self.post_scroll += 3
             elif self.view == "floor":
@@ -2263,13 +2396,25 @@ class SBApp:
             elif self.view == "user":
                 self.user_scroll += 3
             elif self.view == "notify":
-                self.notify_sel += 1
+                self.notify_sel += step
             elif self.view == "dm":
                 self.dm_scroll += 3
             elif self.view == "points":
                 self.points_scroll += 3
             elif self.view == "help":
                 self.help_scroll += 3
+            return
+        if key == "WHEEL_LEFT":
+            if self.view == "list":
+                self._select_tab(self.tab_idx - 1)
+            elif self.view == "post":
+                self._page_prev()
+            return
+        if key == "WHEEL_RIGHT":
+            if self.view == "list":
+                self._select_tab(self.tab_idx + 1)
+            elif self.view == "post":
+                self._page_next()
             return
         if key == "LEFT":
             if self.input_buf:
@@ -2323,21 +2468,70 @@ class SBApp:
             return
 
     def _handle_mouse_click(self, col: int, row: int) -> None:
-        for reg in self._click_regions:
+        for reg in reversed(self._click_regions):
             if reg.row == row and reg.col_start <= col <= reg.col_end:
-                if reg.action == "tab":
-                    self._select_tab(int(reg.payload))
-                elif reg.action == "topic":
-                    idx = int(reg.payload)
+                act = reg.action
+                pld = reg.payload
+                if act == "header_back":
+                    if self.view != "list":
+                        self._go_back()
+                    else:
+                        self.load_topic_list(reset_pages=False)
+                elif act == "cmd":
+                    self._execute_slash(str(pld))
+                elif act == "tab":
+                    self._select_tab(int(pld))
+                elif act == "topic":
+                    idx = int(pld)
                     if 0 <= idx < len(self.topics):
-                        if self.list_sel == idx:
+                        now = time.monotonic()
+                        prev_idx, prev_t = self._last_click_topic
+                        was_sel = idx == self.list_sel
+                        is_double = (idx == prev_idx) and (now - prev_t <= 0.6)
+                        self.list_sel = idx
+                        self._last_click_topic = (idx, now)
+                        if was_sel or is_double:
                             self.open_topic(self.topics[idx].topic_id)
                         else:
-                            self.list_sel = idx
-                elif reg.action == "notify":
-                    self.open_notifications("all")
-                elif reg.action == "popup":
-                    self.input_buf = str(reg.payload) + " "
+                            t_title = truncate_display(self.topics[idx].title, 28)
+                            self.set_status(f"已选中 #{idx + 1}《{t_title}》再次点击或按 Enter 打开", "info")
+                elif act == "open_user":
+                    self.open_user(int(pld))
+                elif act == "open_topic":
+                    self.open_topic(int(pld))
+                elif act == "open_topic_reply":
+                    tid, rno = pld
+                    self.open_topic(int(tid), reply_no=int(rno))
+                elif act == "open_floor":
+                    self.open_floor_box(int(pld))
+                elif act == "select_floor":
+                    fl_no, uname = pld
+                    self.input_buf = f"@{uname} #{fl_no} "
+                    self.input_cursor = len(self.input_buf)
+                    self.set_status(f"已选中 #{fl_no} ({uname})，直接输入回复内容按 Enter 发送", "info")
+                elif act == "preview_image":
+                    self._preview_image(str(pld))
+                elif act == "user_tab":
+                    self.user_tab = str(pld)
+                    self.user_scroll = 0
+                elif act == "notify":
+                    self.open_notifications(str(pld) if pld else "all")
+                elif act == "notify_tab":
+                    self.open_notifications(str(pld))
+                elif act == "notify_item":
+                    idx = int(pld)
+                    now = time.monotonic()
+                    prev_idx, prev_t = self._last_click_notify
+                    was_sel = idx == self.notify_sel
+                    is_double = (idx == prev_idx) and (now - prev_t <= 0.6)
+                    self.notify_sel = idx
+                    self._last_click_notify = (idx, now)
+                    if was_sel or is_double:
+                        self._activate_selected_notify()
+                    else:
+                        self.set_status("已选中通知/会话，再次点击或按 Enter 打开", "info")
+                elif act == "popup":
+                    self.input_buf = str(pld) + " "
                     self.input_cursor = len(self.input_buf)
                 return
 

@@ -335,20 +335,48 @@ class TestTUIAndCLIHelpers(unittest.TestCase):
 
     def test_terminal_input_handles_split_and_concatenated_sgr_mouse(self) -> None:
         ti = _TerminalInput(-1)
-        # Multiple SGR wheel events split mid-sequence (the exact bug that leaked '15M')
+        # Multiple SGR wheel events (vertical + horizontal) and left/right clicks split mid-sequence
         ev1 = ti.feed_bytes(b"\x1b[<65;80;15M\x1b[<65;80;")
-        ev2 = ti.feed_bytes(b"15M\x1b[<0;12;5M\x1b[<0;12;5m")
+        ev2 = ti.feed_bytes(b"15M\x1b[<66;10;5M\x1b[<67;10;5M\x1b[<0;12;5M\x1b[<2;12;5M\x1b[<0;12;5m")
         all_ev = ev1 + ev2
         self.assertEqual(
             all_ev,
             [
                 ("key", "WHEEL_DOWN"),
                 ("key", "WHEEL_DOWN"),
+                ("key", "WHEEL_LEFT"),
+                ("key", "WHEEL_RIGHT"),
                 ("mouse_click", (12, 5)),
+                ("mouse_right_click", (12, 5)),
             ],
         )
-        # Ensure zero leaked char events
         self.assertFalse(any(k == "char" for k, _ in all_ev))
+
+    def test_tui_mouse_click_and_wheel_interactions(self) -> None:
+        app = SBApp(cfg=Config())
+        from sb_cli.parsers import TopicSummary, UserBrief
+
+        app.topics = [
+            TopicSummary(topic_id=100 + i, title=f"帖子 {i}", forum_slug="ai", forum_name="AI", author=UserBrief(uid=10 + i, username=f"u{i}"))
+            for i in range(10)
+        ]
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf), mock.patch("shutil.get_terminal_size", return_value=os.terminal_size((100, 24))):
+            app.render()
+        # Wheel down moves selection by 3
+        app._handle_event("key", "WHEEL_DOWN")
+        self.assertEqual(app.list_sel, 3)
+        app._handle_event("key", "WHEEL_UP")
+        self.assertEqual(app.list_sel, 0)
+        # Clicking row 4 (index 0, already selected) opens topic 100
+        with mock.patch.object(app, "open_topic") as m_open:
+            app._handle_event("mouse_click", (20, 4))
+            m_open.assert_called_once_with(100)
+        # Right click in subview goes back to list
+        app.view = "help"
+        app.view_stack = ["list"]
+        app._handle_event("mouse_right_click", (10, 10))
+        self.assertEqual(app.view, "list")
 
     def test_updater_version_helpers(self) -> None:
         self.assertEqual(extract_version_from_init('__version__ = "0.2.3"'), "0.2.3")
