@@ -797,11 +797,15 @@ def cmd_login(args: argparse.Namespace) -> int:
     redirect_uri = f"http://127.0.0.1:{port}/callback"
     client_id = (args.client_id or cfg.effective_client_id()).strip()
     if not client_id:
+        base = cfg.effective_base_url()
         print(paint("烧饼论坛 sb-cli 使用官方 OpenID Connect (PKCE) 授权登录：", Style.BOLD, Style.CYAN))
-        print(f"  1. 打开 {cfg.effective_base_url()} -> 设置 -> 我的应用 -> 创建应用（未审核应用即可供本人立即使用）")
-        print("  2. 应用类型选「公开客户端（Public）」")
-        print(f"  3. 回调地址填写: {paint(redirect_uri, Style.YELLOW)}")
-        print("  4. 权限勾选: api:read、api:write（如需私信再勾 api:messages）")
+        print(f"  1. 登录后直接打开开发者页面: {paint(base + '/settings/developer/', Style.YELLOW)}")
+        print("     （入口：右上角头像 -> 个人设置 -> 开发者应用；需满足邮箱已验证、注册满 30 天且 ≥ Lv.3）")
+        print("  2. 点击创建应用（未审核应用即可供开发者本人立即使用，无需等待审核）")
+        print("  3. 应用类型选「公开客户端（Public）」，勾选同意《开发者条款》")
+        print(f"  4. 回调地址填写: {paint(redirect_uri, Style.YELLOW)}")
+        print("  5. 论坛接口权限勾选: api:read、api:write（如需私信再勾 api:messages）")
+        print(f"  * 已授权应用可在 {base}/settings/developer/apps/ 随时撤销。")
         print("")
         if not sys.stdin.isatty():
             print(paint("错误: 非交互模式下请通过 `--client-id <ID>` 指定应用 Client ID。", Style.RED), file=sys.stderr)
