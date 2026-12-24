@@ -964,6 +964,12 @@ class TestCookieWebMode(unittest.TestCase):
             self.assertEqual(seen_cursors[-1], enc(12180))
             self.assertEqual(len(seen_cursors), 3)
 
+    def test_display_times_use_beijing_utc_plus_8(self) -> None:
+        from sb_cli.parsers import format_abs_time, parse_iso_timestamp
+
+        ts = parse_iso_timestamp("2026-12-24T13:11:00Z")
+        self.assertEqual(format_abs_time(ts), "2026-12-24 21:11")
+
     def test_tui_status_view_single_back_and_clean_prompt(self) -> None:
         from sb_cli.client import LoginStatus
         from sb_cli.parsers import CheckinStatus, MeProfile, PointEntry, PointsPage, UserProfile

@@ -18,6 +18,7 @@ import threading
 import time
 import tty
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -64,6 +65,7 @@ from sb_cli.parsers import (
     MARKET_FORUMS,
     POSTABLE_FORUMS,
     CheckinStatus,
+    DISPLAY_TZ,
     FloorBox,
     MessageConversation,
     MessageThread,
@@ -900,7 +902,7 @@ class SBApp:
                 ref_lbl = kind_label(self.kind_filter) if self.kind_filter else (forum_short(self.forum_filter) if self.forum_filter else "全部")
             self.set_status(f"正在刷新 {ref_lbl}...", "info")
             self.render()
-        now_ts = time.strftime("%H:%M:%S")
+        now_ts = datetime.now(DISPLAY_TZ).strftime("%H:%M:%S")
         try:
             if self.special_mode == "search" and self.search_keyword:
                 try:

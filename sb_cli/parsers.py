@@ -9,7 +9,7 @@ import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from typing import Any
 
@@ -223,6 +223,9 @@ def parse_iso_timestamp(value: str | None) -> float:
         return 0.0
 
 
+DISPLAY_TZ = timezone(timedelta(hours=8))  # 北京时间 (UTC+8)
+
+
 def format_relative_time(timestamp: float | None, fallback: str = "") -> str:
     if not timestamp or timestamp <= 0:
         return fallback
@@ -237,14 +240,14 @@ def format_relative_time(timestamp: float | None, fallback: str = "") -> str:
         return f"{int(delta // 3600)}小时前"
     if delta < 86400 * 30:
         return f"{int(delta // 86400)}天前"
-    dt = datetime.fromtimestamp(timestamp, tz=timezone.utc).astimezone()
+    dt = datetime.fromtimestamp(timestamp, tz=DISPLAY_TZ)
     return dt.strftime("%Y-%m-%d")
 
 
 def format_abs_time(timestamp: float | None, fallback: str = "") -> str:
     if not timestamp or timestamp <= 0:
         return fallback
-    dt = datetime.fromtimestamp(timestamp, tz=timezone.utc).astimezone()
+    dt = datetime.fromtimestamp(timestamp, tz=DISPLAY_TZ)
     return dt.strftime("%Y-%m-%d %H:%M")
 
 
