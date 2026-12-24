@@ -670,18 +670,30 @@ def parse_web_conversations_html(html_text: str, *, base_url: str = "https://sb.
 def parse_web_dm_thread_html(token: str, html_text: str, *, base_url: str = "https://sb.sb") -> MessageThread:
     msgs: list[MessageItem] = []
     other_name = ""
-    m_hdr = re.search(r'class="[^"]*dm-head[^"]*"[^>]*>.*?<a[^>]*href="/u/(\d+)/"[^>]*>(.*?)</a>', html_text or "", re.S)
     other_uid = 0
-    if m_hdr:
-        other_uid = int(m_hdr.group(1))
-        other_name = html_to_plain_text(m_hdr.group(2))
+
+    # Active conversation item carries data-dm-name="<username>"
+    m_act = re.search(rf'href="/messages/{re.escape(token)}/"[^>]*data-dm-name="([^"]+)"', html_text or "")
+    if not m_act:
+        m_act = re.search(r'class="[^"]*dm-conv[^"]*is-active[^"]*"[^>]*data-dm-name="([^"]+)"', html_text or "")
+    if m_act:
+        other_name = html_mod.unescape(m_act.group(1).strip())
+    if not other_name:
+        m_hdr = re.search(r'class="[^"]*dm-head[^"]*"[^>]*>.*?<a[^>]*href="/u/(\d+)/"[^>]*>(.*?)</a>', html_text or "", re.S)
+        if m_hdr:
+            other_uid = int(m_hdr.group(1))
+            other_name = html_to_plain_text(m_hdr.group(2))
 
     for m in re.finditer(r'<div[^>]*class="[^"]*\bdm-row\b[^"]*"[^>]*>.*?(?=<div[^>]*class="[^"]*\bdm-row\b|</section>|<form|$)', html_text or "", re.S):
         blk = m.group(0)
-        head = blk[:220]
+        head = blk[:260]
         m_id = re.search(r'data-id="(\d+)"', head)
         mid = int(m_id.group(1)) if m_id else len(msgs) + 1
-        from_me = ("is-me" in head or "dm-row-me" in head or "mine" in head)
+        from_me = ("dm-out" in head or "is-me" in head or "dm-row-me" in head or "mine" in head)
+        if not other_name and not from_me:
+            m_qn = re.search(r'data-quote-name="([^"]+)"', head)
+            if m_qn and m_qn.group(1).strip() != "我":
+                other_name = html_mod.unescape(m_qn.group(1).strip())
         m_q = re.search(r'data-quote="([^"]*)"', head)
         m_body = re.search(r'class="[^"]*dm-bubble[^"]*"[^>]*>(.*?)</div>', blk, re.S)
         if m_body:
@@ -692,6 +704,7 @@ def parse_web_dm_thread_html(token: str, html_text: str, *, base_url: str = "htt
             md = html_to_plain_text(blk)
         m_tm = re.search(r'<time[^>]*datetime="([^"]+)"', blk)
         cat = m_tm.group(1) if m_tm else ""
+        is_read = ('data-dm-status="read"' in blk)
         msgs.append(
             MessageItem(
                 id=mid,
@@ -700,6 +713,7 @@ def parse_web_dm_thread_html(token: str, html_text: str, *, base_url: str = "htt
                 content_md=md,
                 created_at=cat,
                 created_ts=parse_iso_timestamp(cat),
+                read=is_read,
             )
         )
     return MessageThread(
@@ -1059,14 +1073,26 @@ class SBWebSession:
             return {"ok": True, "message": "操作成功"}
         raise WebSessionError(f"点亮失败（HTTP {st}）")
 
-    def fetch_notifications(self) -> NotificationPage:
+    def fetch_user_message_token(self, uid: int) -> str:
+        status, final_url, _, body = self._request(f"/u/{int(uid)}/")
+        if "/login/" in final_url or status != 200:
+            return ""
+        m = re.search(r'href="/messages/([a-zA-Z0-9_-]{8,})/"', body)
+        return m.group(1) if m else ""
+
+    def fetch_notifications(self, *, kinds: list[str] | None = None) -> NotificationPage:
         uid = self._ensure_uid()
         status, final_url, _, body = self._request(f"/u/{uid}/notifications/")
         if "/login/" in final_url:
             raise WebAuthExpiredError("Cookie 已失效，无法查看通知。")
         if status != 200:
             raise WebSessionError(f"获取通知失败（HTTP {status}）。")
-        return parse_web_notifications_html(body, base_url=self.base_url)
+        page = parse_web_notifications_html(body, base_url=self.base_url)
+        if kinds:
+            wanted = {k.strip().lower() for k in kinds if k.strip()}
+            page.notifications = [n for n in page.notifications if n.kind in wanted]
+            page.total = len(page.notifications)
+        return page
 
     def mark_notifications_read(self) -> dict[str, Any]:
         uid = self._ensure_uid()

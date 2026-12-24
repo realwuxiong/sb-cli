@@ -894,22 +894,26 @@ class SBApp:
     def open_dm(self, token_or_uid: str) -> None:
         tok = token_or_uid.strip()
         if tok.isdigit():
-            try:
-                prof = self.client.fetch_user(int(tok))
-                if not prof.message_token:
-                    self.set_status("无法获取该用户的私信地址（需要 api:messages 权限或对方已拉黑）。", "warn")
+            idx = int(tok)
+            if 1 <= idx <= len(self.conversations):
+                tok = self.conversations[idx - 1].token
+            else:
+                try:
+                    prof = self.client.fetch_user(idx)
+                    if not prof.message_token:
+                        self.set_status("无法获取该用户的私信地址（请确认已登录或对方未拉黑）。", "warn")
+                        return
+                    tok = prof.message_token
+                except SBError as exc:
+                    self.set_status(f"查找用户失败: {exc}", "err")
                     return
-                tok = prof.message_token
-            except SBError as exc:
-                self.set_status(f"查找用户失败: {exc}", "err")
-                return
         try:
             thread = self.client.fetch_message_thread(tok)
         except SBError as exc:
             self.set_status(f"打开私信会话失败: {exc}", "err")
             return
         self.current_dm = thread
-        self.dm_scroll = 0
+        self.dm_scroll = 999999
         self._push_view("dm")
         who = thread.other.username if thread.other else "已注销用户"
         self.set_status(f"私信对话：{who}（直接输入回车即可发送）", "ok")

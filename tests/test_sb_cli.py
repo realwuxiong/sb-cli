@@ -45,6 +45,7 @@ from sb_cli.web import (
     extract_forms_from_html,
     parse_logged_in_user_html,
     parse_web_conversations_html,
+    parse_web_dm_thread_html,
     parse_web_topic_html,
     parse_web_topic_list_html,
 )
@@ -514,6 +515,27 @@ class TestCookieWebMode(unittest.TestCase):
         self.assertEqual(len(convs), 1)
         self.assertEqual(convs[0].token, "tok_abc")
         self.assertEqual(convs[0].unread, 2)
+
+        thread_html = """
+        <a class="dm-conv is-active" href="/messages/tok_abc/" data-dm-name="liolilin"></a>
+        <div class="dm-row dm-in" data-id="101" data-quote="你好" data-quote-name="liolilin">
+          <div class="dm-bubble"><p>你好</p></div>
+          <time datetime="2026-10-18T03:48:35Z"></time>
+        </div>
+        <div class="dm-row dm-out" data-id="102" data-quote="收到" data-quote-name="我">
+          <div class="dm-bubble"><p>收到</p></div>
+          <span data-dm-status="read">已读</span>
+          <time datetime="2026-10-18T04:00:00Z"></time>
+        </div>
+        <form data-chat-form method="post" action="/messages/tok_abc/"><textarea name="content"></textarea></form>
+        """
+        th = parse_web_dm_thread_html("tok_abc", thread_html)
+        self.assertEqual(th.other.username if th.other else "", "liolilin")
+        self.assertEqual(len(th.messages), 2)
+        self.assertFalse(th.messages[0].from_me)
+        self.assertTrue(th.messages[1].from_me)
+        self.assertTrue(th.messages[1].read)
+        self.assertTrue(th.can_send)
 
     def test_client_routes_cookie_mode_to_web_session(self) -> None:
         cfg = Config(cookie="__Host-bbs_session=test_sess")

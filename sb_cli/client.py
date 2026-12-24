@@ -518,7 +518,16 @@ class SBClient:
 
     def fetch_user(self, uid: int) -> UserProfile:
         data = self._api_request(f"/users/{int(uid)}/")
-        return parse_user_profile(data, base_url=self.base_url)
+        prof = parse_user_profile(data, base_url=self.base_url)
+        if not prof.message_token and self.config.has_cookie_auth():
+            try:
+                tok = self._web.fetch_user_message_token(uid)
+                if tok:
+                    prof.message_token = tok
+                    prof.can_message = True
+            except WebSessionError:
+                pass
+        return prof
 
     def fetch_user_replies(self, uid: int, *, cursor: str = "", limit: int = 20) -> tuple[list[UserReplySummary], int, str]:
         params: dict[str, Any] = {"limit": max(1, min(50, int(limit)))}
@@ -599,7 +608,7 @@ class SBClient:
         limit: int = 30,
     ) -> NotificationPage:
         if self._use_cookie_web():
-            return self._call_web(self._web.fetch_notifications)
+            return self._call_web(self._web.fetch_notifications, kinds=kinds)
         params: dict[str, Any] = {"limit": max(1, min(50, int(limit)))}
         if kinds:
             params["kinds"] = ",".join(k.strip() for k in kinds if k.strip())
