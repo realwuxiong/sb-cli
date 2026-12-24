@@ -654,6 +654,109 @@ class TestCookieWebMode(unittest.TestCase):
             self.assertTrue(res.ok)
             self.assertEqual(seen_reqs, [("https://sb.sb/notifications/seen/", "csrf_tok_99")])
 
+    def test_web_points_parses_level_progress_and_daily_growth(self) -> None:
+        from sb_cli.web import parse_web_points_html
+
+        html = """
+        <div class="points-counter"><span class="points-counter-label">可用烧饼</span><span class="points-counter-value">3896</span></div>
+        <div class="points-counter"><span class="points-counter-label">成长值</span><span class="points-counter-value">7719</span></div>
+        <div class="points-level-block">
+          <span class="points-progress-pct">83%</span>
+          <div class="points-progress" aria-valuenow="83"></div>
+          <p class="points-progress-note">距离 Lv.35 内容能手 还差 <b>71</b> 成长值（7719 / 7790）
+        </div>
+        <div class="points-daily">
+          <div class="points-daily-head"><span class="points-daily-total"><b>69</b> / 279</span></div>
+          <ul class="points-daily-list">
+            <li class="points-daily-item"><div class="points-daily-row"><span class="points-daily-label">发主题</span> <span class="points-daily-num">0 / 5 次 · +0 / 10</span></div><div class="points-progress" aria-valuenow="0"></div>
+            <li class="points-daily-item"><div class="points-daily-row"><span class="points-daily-label">签到</span> <span class="points-daily-num">+54 / ∞</span></div><div class="points-progress" aria-valuenow="100"></div>
+          </ul>
+        </div>
+        <table class="list points-ledger">
+          <tr><th>时间<th>项目<th>烧饼<th>成长值<th>余额
+          <tr><td><time datetime="2026-12-24T05:00:00Z">05:00</time><td>签到<span class="points-note">连签7天</span><td>+54<td>+54<td>3896
+        </table>
+        """
+        page = parse_web_points_html(html)
+        self.assertEqual(page.points, 3896)
+        self.assertEqual(page.growth, 7719)
+        self.assertEqual(page.level_progress_pct, 83)
+        self.assertIn("距离 Lv.35 内容能手", page.level_progress_note)
+        self.assertEqual(page.daily_growth_total, "69 / 279")
+        self.assertEqual(len(page.daily_growth_items), 2)
+        self.assertEqual(page.daily_growth_items[1]["label"], "签到")
+        self.assertEqual(page.daily_growth_items[1]["pct"], 100)
+        self.assertEqual(len(page.entries), 1)
+
+    def test_tui_status_view_single_back_and_clean_prompt(self) -> None:
+        from sb_cli.client import LoginStatus
+        from sb_cli.parsers import CheckinStatus, MeProfile, PointEntry, PointsPage, UserProfile
+        from sb_cli.tui import SBApp
+
+        app = SBApp(cfg=Config(cookie="__Host-bbs_session=test_cookie"))
+        me = MeProfile(
+            uid=65,
+            username="MrBurger",
+            level=34,
+            level_name="资深创作者",
+            points=3896,
+            growth=7719,
+            online=True,
+            email_verified=True,
+            can_speak=True,
+            unread_notifications=2,
+            unread_messages=1,
+            wallets={"dami": 0, "maodou": 104600, "game_coins": 18996, "mantou": {"available": 4333, "frozen": 0}},
+        )
+        prof = UserProfile(
+            uid=65,
+            username="MrBurger",
+            level=34,
+            level_name="资深创作者",
+            uid_vanity=True,
+            topic_count=303,
+            reply_count=2943,
+            following_count=1,
+            follower_count=5,
+            created_at="2026-08-24T03:23:17Z",
+        )
+        chk = CheckinStatus(checked_today=True, streak=7, message="今日已签到")
+        pts = PointsPage(
+            points=3896,
+            growth=7719,
+            total=1,
+            level_progress_pct=83,
+            level_progress_note="距离 Lv.35 内容能手 还差 71 成长值（7719 / 7790）",
+            daily_growth_total="69 / 279",
+            daily_growth_items=[{"label": "签到", "num": "+54 / ∞", "pct": 100}],
+            entries=[PointEntry(points=54, growth=54, reason="checkin", reason_label="签到", note="连签7天", balance_points=3896, created_at="2026-12-24T05:00:00Z")],
+        )
+
+        with mock.patch.object(app.client, "check_login_status", return_value=LoginStatus(logged_in=True, state="logged_in", me=me)), mock.patch.object(
+            app.client, "fetch_user", return_value=prof
+        ), mock.patch.object(app.client, "fetch_checkin_status", return_value=chk), mock.patch.object(
+            app.client, "fetch_my_points", return_value=pts
+        ):
+            app._execute_slash("/status")
+
+        self.assertEqual(app.view, "status")
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf), mock.patch("shutil.get_terminal_size", return_value=os.terminal_size((120, 36))):
+            app.render()
+        out = buf.getvalue()
+        self.assertIn("‹ 返回 │ 账号状态与个人详情", out)
+        self.assertNotIn("[←返回]", out)
+        self.assertNotIn("sb>", out)
+        self.assertIn("MrBurger", out)
+        self.assertIn("Lv.34 资深创作者", out)
+        self.assertIn("距离 Lv.35 内容能手", out)
+        self.assertIn("104600", out)
+        self.assertIn("18996", out)
+        self.assertIn("4333", out)
+        self.assertIn("连续签到 7 天", out)
+        self.assertIn("69 / 279", out)
+        self.assertIn("连签7天", out)
+
 
 if __name__ == "__main__":
     unittest.main()

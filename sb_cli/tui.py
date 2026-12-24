@@ -34,6 +34,7 @@ from sb_cli.config import (
     Config,
     extract_headers_from_curl,
     load_config,
+    mask_cookie,
     save_config,
     save_list_cache,
 )
@@ -61,6 +62,7 @@ from sb_cli.parsers import (
     FORUM_LABELS,
     MARKET_FORUMS,
     POSTABLE_FORUMS,
+    CheckinStatus,
     FloorBox,
     MessageConversation,
     MessageThread,
@@ -287,7 +289,7 @@ SLASH_COMMANDS: tuple[SlashCommand, ...] = (
     SlashCommand("/refresh", "/refresh", "刷新当前页面"),
     SlashCommand("/login", "/login [Cookie或cURL]", "粘贴浏览器 Copy as cURL 或 Cookie 立即登录"),
     SlashCommand("/logout", "/logout", "登出并清除本地 Cookie 与令牌"),
-    SlashCommand("/status", "/status", "刷新当前登录账号信息"),
+    SlashCommand("/status", "/status", "查看个人账号详情、升级进度、钱包与今日成长值"),
     SlashCommand("/theme", "/theme [light|dark|auto]", "切换白底 / 黑底 / 自动主题"),
     SlashCommand("/update", "/update [now]", "检查版本更新（now 立即更新）"),
     SlashCommand("/back", "/back", "返回上一级页面"),
@@ -649,6 +651,12 @@ class SBApp:
         # Points view state
         self.points_page: PointsPage | None = None
         self.points_scroll: int = 0
+
+        # Account status dashboard state
+        self.status_scroll: int = 0
+        self.status_profile: UserProfile | None = None
+        self.status_checkin: CheckinStatus | None = None
+        self.status_points: PointsPage | None = None
 
         # Help scroll
         self.help_scroll: int = 0
@@ -1036,6 +1044,43 @@ class SBApp:
         self.points_scroll = 0
         self._push_view("points")
         self.set_status(f"烧饼 🫓 {page.points} | 成长值 🚀 {page.growth}", "ok")
+
+    def open_status(self) -> None:
+        st = self.client.check_login_status()
+        with self._bg_lock:
+            self.login_status = st
+            if st.logged_in and st.me:
+                self.unread_notifications = st.me.unread_notifications
+                self.unread_messages = st.me.unread_messages
+
+        self.status_profile = None
+        self.status_checkin = None
+        self.status_points = None
+
+        if st.logged_in and st.me:
+            uid = st.me.uid
+            if uid:
+                try:
+                    self.status_profile = self.client.fetch_user(uid)
+                except SBError:
+                    pass
+            try:
+                self.status_checkin = self.client.fetch_checkin_status()
+            except SBError:
+                pass
+            try:
+                self.status_points = self.client.fetch_my_points()
+            except SBError:
+                pass
+
+        self.status_scroll = 0
+        self._push_view("status")
+        if st.logged_in and st.me:
+            pts = f" 🫓{st.me.points}" if st.me.points is not None else ""
+            lv = f" Lv.{st.me.level}" if st.me.level is not None else ""
+            self.set_status(f"已登录: {st.me.username} (UID {st.me.uid}{lv}{pts})", "ok")
+        else:
+            self.set_status(st.message or "当前为访客模式，输入 /login 导入 Cookie 登录", "warn")
 
     # ── Background Workers ───────────────────────────────────────
 
@@ -1457,9 +1502,11 @@ class SBApp:
                 self.open_dm(self.current_dm.token)
             elif self.view == "points":
                 self.open_points()
+            elif self.view == "status":
+                self.open_status()
             return
-        if cmd == "/status":
-            self.refresh_login_status(quiet=False)
+        if cmd in ("/status", "/me", "/whoami"):
+            self.open_status()
             return
         if cmd == "/login":
             if arg:
@@ -1953,8 +2000,28 @@ class SBApp:
         # Use explicit 1-based cursor positioning per row + disable autowrap during frame draw
         frame: list[str] = []
 
-        # Row 1: Top bordered header bar (NodeSeek-CLI style: ╭ brand ──── badges ╮)
-        if self.view != "list":
+        # Row 1: Top bordered header bar (NodeSeek-CLI style: ╭ brand/back ──── badges ╮)
+        if self.view == "post" and self.current_topic:
+            left_plain = f" ‹ 返回 │ 帖子 #{self.current_topic.topic_id} "
+        elif self.view == "image_viewer" and self._viewer_images:
+            cur_im = self._viewer_images[min(self._viewer_idx, len(self._viewer_images) - 1)]
+            left_plain = f" ‹ 返回 │ 图片 #{cur_im.index} ({self._viewer_idx + 1}/{len(self._viewer_images)}) "
+        elif self.view == "floor":
+            left_plain = f" ‹ 返回 │ #{self.current_floor_no} 楼中楼 "
+        elif self.view == "notify":
+            left_plain = " ‹ 返回 │ 私信会话 " if self.notify_tab == "dm" else " ‹ 返回 │ 通知中心 "
+        elif self.view == "dm" and self.current_dm:
+            who = self.current_dm.other.username if self.current_dm.other else "私信"
+            left_plain = f" ‹ 返回 │ 私信：{truncate_display(who, 16)} "
+        elif self.view == "user" and self.current_user:
+            left_plain = f" ‹ 返回 │ {truncate_display(self.current_user.username, 16)} (UID {self.current_user.uid}) "
+        elif self.view == "points":
+            left_plain = " ‹ 返回 │ 烧饼明细 "
+        elif self.view == "status":
+            left_plain = " ‹ 返回 │ 账号状态与个人详情 "
+        elif self.view == "help":
+            left_plain = " ‹ 返回 │ 帮助与快捷键 "
+        elif self.view != "list":
             left_plain = f" ‹ 返回 │ 🫓 烧饼论坛 sb.sb v{__version__} "
         else:
             left_plain = f" 🫓 烧饼论坛 sb.sb v{__version__} "
@@ -1972,7 +2039,7 @@ class SBApp:
             me = st.me
             lv_s = f"Lv.{me.level}" if me.level is not None else ""
             pts_s = f"🫓{me.points}" if me.points is not None else ""
-            right_items.append((f"{t.green}{BOLD}{me.username}{RESET} {t.accent}{lv_s}{RESET} {t.yellow}{pts_s}{RESET}", "cmd", "/points"))
+            right_items.append((f"{t.green}{BOLD}{me.username}{RESET} {t.accent}{lv_s}{RESET} {t.yellow}{pts_s}{RESET}", "cmd", "/status"))
             notif_lbl = f"{t.red}{BOLD}🔔{u_n}未读{RESET}" if u_n > 0 else f"{t.muted}🔔通知{RESET}"
             right_items.append((notif_lbl, "notify", "all"))
             dm_lbl = f"{t.magenta}{BOLD}✉{u_m}私信{RESET}" if (u_m or 0) > 0 else f"{t.muted}✉私信{RESET}"
@@ -2040,7 +2107,6 @@ class SBApp:
                 rc_col += w_it + 1
         elif self.view == "post" and self.current_topic:
             btns: list[tuple[str, str, Any]] = [
-                (f"{t.yellow}[←返回]{RESET}", "header_back", None),
                 (f"{t.tab_active if self.post_only_op else t.muted}[只看楼主]{RESET}", "cmd", "/op"),
                 (f"{t.accent}[布局:{self.post_layout}]{RESET}", "cmd", "/layout"),
                 (f"{t.accent}[顺序:{'倒' if self.post_order == 'desc' else '正'}]{RESET}", "cmd", "/order"),
@@ -2064,7 +2130,7 @@ class SBApp:
             frame.append(bar)
         elif self.view == "image_viewer":
             img = self._viewer_images[self._viewer_idx] if (0 <= self._viewer_idx < len(self._viewer_images)) else None
-            btns = [(f"{t.yellow}[←返回]{RESET}", "header_back", None)]
+            btns = []
             if self._viewer_idx > 0:
                 btns.append((f"{t.blue}[‹上一张]{RESET}", "img_prev", None))
             if self._viewer_idx + 1 < len(self._viewer_images):
@@ -2082,7 +2148,6 @@ class SBApp:
             frame.append(bar)
         elif self.view == "notify":
             btns = [
-                (f"{t.yellow}[←返回]{RESET}", "header_back", None),
                 (f"{t.green}[✓全部已读]{RESET}", "cmd", "/notify read"),
                 (f"{t.accent}[刷新]{RESET}", "cmd", "/refresh"),
             ]
@@ -2095,6 +2160,32 @@ class SBApp:
                 c_pos += w_it + 1
             bar += f"{t.muted}· 点击标签切换分类 · 双击打开 · 右键返回{RESET}"
             frame.append(bar)
+        elif self.view == "status":
+            if st.logged_in and st.me:
+                btns = [
+                    (f"{t.accent}[刷新]{RESET}", "cmd", "/refresh"),
+                    (f"{t.blue}[我的主页]{RESET}", "cmd", "/user"),
+                    (f"{t.yellow}[烧饼明细]{RESET}", "cmd", "/points"),
+                    (f"{t.green}[我的收藏]{RESET}", "cmd", "/bookmarks"),
+                    (f"{t.magenta}[关注动态]{RESET}", "cmd", "/following"),
+                    (f"{t.accent}[通知中心]{RESET}", "notify", "all"),
+                ]
+            else:
+                btns = [
+                    (f"{t.green}[立即登录]{RESET}", "cmd", "/login"),
+                    (f"{t.accent}[刷新]{RESET}", "cmd", "/refresh"),
+                ]
+            bar = " "
+            c_pos = 2
+            for styled_txt, act, pld in btns:
+                w_it = visible_width(styled_txt)
+                if c_pos + w_it >= cols:
+                    break
+                bar += styled_txt + " "
+                self._click_regions.append(_ClickRegion(2, c_pos, c_pos + max(1, w_it) - 1, act, pld))
+                c_pos += w_it + 1
+            bar += f"{t.muted}· 滚轮/↑↓ 滚动 · 右键/Esc 返回{RESET}"
+            frame.append(bar)
         else:
             ctx_map = {
                 "floor": "楼中楼展开 · 滚轮/↑↓ 滚动 · 右键/Esc 返回",
@@ -2103,10 +2194,8 @@ class SBApp:
                 "points": "烧饼明细 · 滚轮/↑↓ 滚动 · 右键/Esc 返回",
                 "help": "帮助与快捷键 · 滚轮/↑↓ 滚动 · 右键/Esc 返回",
             }
-            back_pill = f"{t.yellow}[←返回]{RESET}"
-            self._click_regions.append(_ClickRegion(2, 2, 2 + visible_width(back_pill) - 1, "header_back"))
-            ctx = truncate_display(ctx_map.get(self.view, ""), max(10, cols - 12))
-            frame.append(f" {back_pill} {t.muted}{ctx}{RESET}")
+            ctx = truncate_display(ctx_map.get(self.view, ""), max(10, cols - 4))
+            frame.append(f" {t.muted}{ctx}{RESET}")
 
         # Row 3: Top divider
         frame.append(f"{t.divider}{'─' * cols}{RESET}")
@@ -2153,13 +2242,13 @@ class SBApp:
 
         # Input prompt row
         if self.awaiting_login_paste:
-            prompt_lbl = "登录cURL/Cookie> "
+            prompt_lbl = " 粘贴cURL/Cookie › "
         elif self.view == "post" and self.current_topic:
-            prompt_lbl = "回复> "
+            prompt_lbl = " 回复 › "
         elif self.view == "dm" and self.current_dm:
-            prompt_lbl = "私信> "
+            prompt_lbl = " 私信 › "
         else:
-            prompt_lbl = "sb> "
+            prompt_lbl = " › "
         max_in_w = max(10, cols - display_width(prompt_lbl) - 2)
         shown_in = truncate_display(self.input_buf, max_in_w) if display_width(self.input_buf) > max_in_w else self.input_buf
         placeholder = ""
@@ -2170,6 +2259,8 @@ class SBApp:
                 ph_raw = "输入回复回车发送，按 Tab 选楼层，或输入 / 命令..."
             elif self.view == "dm":
                 ph_raw = "输入私信内容回车发送，或 Esc 返回..."
+            elif self.view != "list":
+                ph_raw = "↑↓ / 滚轮滚动 · 输入 / 弹出命令菜单 · Esc 返回"
             else:
                 ph_raw = "Enter 打开选中帖 · 输入关键词搜索 · 输入 / 弹出命令菜单"
             placeholder = f"{t.muted}{truncate_display(ph_raw, max_in_w)}{RESET}"
@@ -2250,6 +2341,8 @@ class SBApp:
             return self._render_dm_body(cols, height)
         if self.view == "points":
             return self._render_points_body(cols, height)
+        if self.view == "status":
+            return self._render_status_body(cols, height)
         if self.view == "help":
             return self._render_help_body(cols, height)
         return [f" {t.muted}（空白视图）{RESET}"]
@@ -2531,6 +2624,187 @@ class SBApp:
         self.points_scroll = max(0, min(self.points_scroll, max_s))
         return lines[self.points_scroll : self.points_scroll + height]
 
+    def _render_status_body(self, cols: int, height: int) -> list[str]:
+        t = self.theme
+        thin = f"  {t.divider}{'─' * max(12, cols - 4)}{RESET}"
+        with self._bg_lock:
+            st = self.login_status
+            u_n = self.unread_notifications
+            u_m = self.unread_messages
+
+        lines: list[str] = []
+        auth_mode = self.cfg.auth_mode()
+        auth_lbl = {
+            "cookie": "浏览器 Cookie（完整站内权限）",
+            "oidc": "OIDC API 令牌",
+            "both": "浏览器 Cookie + OIDC API 令牌",
+            "guest": "访客（未登录）",
+        }.get(auth_mode, auth_mode)
+
+        if not st.logged_in or not st.me:
+            lines.append(f"  {t.yellow}{BOLD}当前为访客模式{RESET}")
+            lines.append(thin)
+            lines.append(f"    登录状态 : {t.yellow}{st.message or '未登录'}{RESET}")
+            lines.append(f"    认证方式 : {t.muted}{auth_lbl}{RESET}")
+            lines.append(f"    登录引导 : 输入 {t.accent}/login{RESET} 并粘贴浏览器 Copy as cURL (bash) 或 Cookie 即可登录")
+            lines.append("")
+        else:
+            me = st.me
+            prof = self.status_profile
+            pts_page = self.status_points
+            chk = self.status_checkin
+
+            lv_num = me.level if me.level is not None else (prof.level if prof else None)
+            lv_name = me.level_name or (prof.level_name if prof else "")
+            lv_s = f"Lv.{lv_num} {lv_name}".strip() if lv_num is not None else ""
+            vanity_s = f" {t.yellow}[靓号]{RESET}" if (me.uid_vanity or (prof and prof.uid_vanity)) else ""
+            online_s = f"{t.green}● 在线{RESET}" if (me.online or (prof and prof.online)) else f"{t.muted}○ 离线{RESET}"
+
+            lines.append(f"  {t.accent}{BOLD}账号概览{RESET}")
+            lines.append(thin)
+            lines.append(
+                f"    用户     : {t.green}{BOLD}{me.username}{RESET}  {t.muted}UID {me.uid}{RESET}{vanity_s}  "
+                f"{t.yellow}{BOLD}{lv_s}{RESET}  {online_s}"
+            )
+            eff_ck = self.cfg.effective_cookie()
+            cred_hint = ""
+            if eff_ck:
+                sess_m = re.search(r"(__Host-bbs_session=[^;]+)", eff_ck)
+                cred_raw = mask_cookie(sess_m.group(1) if sess_m else eff_ck)
+                cred_hint = f" ({truncate_display(cred_raw, max(16, cols - 44))})"
+            lines.append(f"    认证方式 : {t.accent}{auth_lbl}{RESET}{t.muted}{cred_hint}{RESET}")
+
+            flags: list[str] = []
+            flags.append(f"{t.green}邮箱已验证{RESET}" if me.email_verified else f"{t.yellow}邮箱未验证{RESET}")
+            flags.append(f"{t.green}可正常发言{RESET}" if me.can_speak else f"{t.red}发言受限{RESET}")
+            if me.in_debt:
+                flags.append(f"{t.red}负债中{RESET}")
+            if prof and prof.created_at:
+                flags.append(f"{t.muted}注册于 {format_abs_time(prof.created_ts, prof.created_at[:10])}{RESET}")
+            lines.append("    账号状态 : " + "  ·  ".join(flags))
+
+            # Stats (prefer accurate UserProfile counts over sidebar combined count)
+            t_cnt = prof.topic_count if prof is not None else me.topic_count
+            r_cnt = prof.reply_count if prof is not None else me.reply_count
+            fol_cnt = prof.following_count if prof is not None else me.following_count
+            fan_cnt = prof.follower_count if prof is not None else me.follower_count
+            stat_parts = [f"主题 {BOLD}{t_cnt}{RESET}"]
+            if prof is not None or r_cnt:
+                stat_parts.append(f"回帖 {BOLD}{r_cnt}{RESET}")
+            if prof is not None or fol_cnt or fan_cnt:
+                stat_parts.append(f"关注 {BOLD}{fol_cnt}{RESET} / 粉丝 {BOLD}{fan_cnt}{RESET}")
+            if me.bookmark_topic_count:
+                stat_parts.append(f"收藏 {BOLD}{me.bookmark_topic_count}{RESET}")
+            n_col = t.red if u_n > 0 else t.muted
+            m_col = t.magenta if (u_m or 0) > 0 else t.muted
+            stat_parts.append(f"未读通知 {n_col}{BOLD}{u_n}{RESET}")
+            if u_m is not None:
+                stat_parts.append(f"未读私信 {m_col}{BOLD}{u_m}{RESET}")
+            lines.append("    社区数据 : " + "   ".join(stat_parts))
+
+            # Level progress bar from /points/
+            if pts_page and (pts_page.level_progress_pct is not None or pts_page.level_progress_note):
+                pct = pts_page.level_progress_pct
+                bar_s = ""
+                if pct is not None:
+                    bar_w = 12
+                    filled = min(bar_w, max(0, round(pct * bar_w / 100)))
+                    bar_s = f"{t.accent}[{'█' * filled}{'░' * (bar_w - filled)}] {pct}%{RESET}  "
+                note_s = pts_page.level_progress_note
+                lines.append(f"    升级进度 : {bar_s}{t.muted}{note_s}{RESET}")
+
+            bio = me.bio or (prof.bio if prof else "")
+            if bio:
+                lines.append(f"    个人简介 : {t.muted}{truncate_display(bio, max(20, cols - 16))}{RESET}")
+            lines.append("")
+
+            # Assets & Wallets
+            lines.append(f"  {t.accent}{BOLD}资产与钱包{RESET}")
+            lines.append(thin)
+            cur_pts = pts_page.points if (pts_page and pts_page.points) else (me.points or 0)
+            cur_grw = pts_page.growth if (pts_page and pts_page.growth) else (me.growth or 0)
+            lines.append(
+                f"    核心积分 : {t.yellow}{BOLD}🫓 {cur_pts} 烧饼{RESET}    "
+                f"{t.accent}{BOLD}🚀 {cur_grw} 成长值{RESET}"
+            )
+            w = me.wallets or {}
+            wallet_parts: list[str] = []
+            if "dami" in w and w["dami"] is not None:
+                wallet_parts.append(f"大米 {BOLD}{w['dami']}{RESET}")
+            if "maodou" in w and w["maodou"] is not None:
+                wallet_parts.append(f"毛豆 {BOLD}{w['maodou']}{RESET}")
+            if "game_coins" in w and w["game_coins"] is not None:
+                wallet_parts.append(f"游戏币 {BOLD}{w['game_coins']}{RESET}")
+            mt = w.get("mantou")
+            if isinstance(mt, dict):
+                avail = mt.get("available", 0)
+                frz = mt.get("frozen", 0)
+                frz_s = f" (冻结 {frz})" if frz else ""
+                wallet_parts.append(f"馒头 {BOLD}{avail}{RESET}{t.muted}{frz_s}{RESET}")
+            if wallet_parts:
+                lines.append("    扩展钱包 : " + "   ".join(wallet_parts))
+            lines.append("")
+
+            # Check-in & Today's growth progress
+            lines.append(f"  {t.accent}{BOLD}每日签到与今日成长值{RESET}")
+            lines.append(thin)
+            checked = (chk.checked_today if chk is not None else me.checked_today)
+            streak = (chk.streak if chk is not None else me.checkin_streak)
+            if checked:
+                stk_s = f"（已连续签到 {streak} 天）" if streak else ""
+                lines.append(f"    今日签到 : {t.green}{BOLD}✓ 已签到{RESET}{t.muted}{stk_s}{RESET}")
+            else:
+                lines.append(
+                    f"    今日签到 : {t.yellow}○ 今日未签到{RESET} "
+                    f"{t.muted}（网页签到: {self.cfg.effective_base_url()}/checkin/）{RESET}"
+                )
+
+            if pts_page and pts_page.daily_growth_total:
+                lines.append(f"    今日成长 : {t.accent}{BOLD}{pts_page.daily_growth_total}{RESET} {t.muted}（按 UTC 计日）{RESET}")
+                for item in pts_page.daily_growth_items:
+                    lbl = pad_display(str(item.get("label", "")), 10)
+                    num = str(item.get("num", ""))
+                    ipct = int(item.get("pct", 0) or 0)
+                    bw = 8
+                    fl = min(bw, max(0, round(ipct * bw / 100)))
+                    bcol = t.green if ipct >= 100 else t.accent
+                    bar = f"{bcol}[{'█' * fl}{'░' * (bw - fl)}]{RESET}"
+                    lines.append(f"      {t.muted}{lbl}{RESET}  {bar}  {num}")
+            lines.append("")
+
+            # Recent points ledger
+            if pts_page and pts_page.entries:
+                shown_n = min(12, len(pts_page.entries))
+                lines.append(f"  {t.accent}{BOLD}最近烧饼流水（最新 {shown_n} 条 · 输入 /points 查看完整明细）{RESET}")
+                lines.append(thin)
+                for e in pts_page.entries[:shown_n]:
+                    sp = f"+{e.points}" if e.points > 0 else str(e.points)
+                    col = t.green if e.points > 0 else (t.red if e.points < 0 else t.muted)
+                    ts = format_abs_time(e.created_ts, e.created_at[:16])
+                    note = f" · {e.note}" if e.note else ""
+                    row_txt = (
+                        f"    {t.muted}{pad_display(ts, 16)}{RESET}  "
+                        f"{col}{BOLD}{pad_display(sp, 6, 'right')} 🫓{RESET}  "
+                        f"{e.reason_label}{t.muted}{note} (余 {e.balance_points}){RESET}"
+                    )
+                    lines.append(row_txt)
+                lines.append("")
+
+        # Client runtime info
+        lines.append(f"  {t.accent}{BOLD}客户端环境{RESET}")
+        lines.append(thin)
+        proto = self._effective_image_protocol()
+        pil_s = f"{t.green}Pillow 已就绪{RESET}" if has_pillow() else f"{t.yellow}未安装 Pillow{RESET}"
+        lines.append(
+            f"    版本/主题 : {BOLD}sb-cli v{__version__}{RESET}  ·  "
+            f"主题 {self.theme.name} ({self.cfg.effective_theme()})  ·  "
+            f"图片 {protocol_display_name(proto)} ({pil_s})"
+        )
+
+        max_s = max(0, len(lines) - height)
+        self.status_scroll = max(0, min(self.status_scroll, max_s))
+        return lines[self.status_scroll : self.status_scroll + height]
+
     def _render_help_body(self, cols: int, height: int) -> list[str]:
         t = self.theme
         lines = [
@@ -2698,6 +2972,8 @@ class SBApp:
                 self.dm_scroll = max(0, self.dm_scroll - 3)
             elif self.view == "points":
                 self.points_scroll = max(0, self.points_scroll - 3)
+            elif self.view == "status":
+                self.status_scroll = max(0, self.status_scroll - 3)
             elif self.view == "help":
                 self.help_scroll = max(0, self.help_scroll - 3)
             return
@@ -2720,6 +2996,8 @@ class SBApp:
                 self.dm_scroll += 3
             elif self.view == "points":
                 self.points_scroll += 3
+            elif self.view == "status":
+                self.status_scroll += 3
             elif self.view == "help":
                 self.help_scroll += 3
             return
@@ -2782,6 +3060,8 @@ class SBApp:
                 self.floor_scroll += 15
             elif self.view == "dm":
                 self.dm_scroll += 15
+            elif self.view == "status":
+                self.status_scroll += 15
             return
         if key == "PGUP":
             if self.view == "list":
@@ -2792,6 +3072,8 @@ class SBApp:
                 self.floor_scroll = max(0, self.floor_scroll - 15)
             elif self.view == "dm":
                 self.dm_scroll = max(0, self.dm_scroll - 15)
+            elif self.view == "status":
+                self.status_scroll = max(0, self.status_scroll - 15)
             return
 
     def _handle_mouse_click(self, col: int, row: int) -> None:

@@ -682,6 +682,10 @@ class PointsPage:
     growth: int = 0
     total: int = 0
     next_cursor: str = ""
+    level_progress_pct: int | None = None
+    level_progress_note: str = ""
+    daily_growth_total: str = ""
+    daily_growth_items: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

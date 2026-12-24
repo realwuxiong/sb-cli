@@ -777,7 +777,50 @@ def parse_web_points_html(html_text: str) -> PointsPage:
                 created_ts=parse_iso_timestamp(cat),
             )
         )
-    return PointsPage(entries=entries, points=pts, growth=grw, total=len(entries))
+    level_progress_pct: int | None = None
+    level_progress_note = ""
+    m_lvl = re.search(r'<div[^>]*class="[^"]*points-level-block[^"]*"[^>]*>(.*?)</div>\s*<div[^>]*class="[^"]*points-daily', html_text or "", re.S)
+    if not m_lvl:
+        m_lvl = re.search(r'<div[^>]*class="[^"]*points-level-block[^"]*"[^>]*>(.*?)(?=<div[^>]*class="[^"]*points-daily|<table|$)', html_text or "", re.S)
+    if m_lvl:
+        lvl_blk = m_lvl.group(1)
+        m_pct = re.search(r'class="points-progress-pct"[^>]*>\s*(\d+)\s*%', lvl_blk)
+        if not m_pct:
+            m_pct = re.search(r'aria-valuenow="(\d+)"', lvl_blk)
+        if m_pct:
+            level_progress_pct = int(m_pct.group(1))
+        m_note = re.search(r'<p[^>]*class="points-progress-note"[^>]*>(.*?)(?:</p>|</div>|$)', lvl_blk, re.S)
+        if m_note:
+            level_progress_note = html_to_plain_text(m_note.group(1))
+
+    daily_growth_total = ""
+    daily_growth_items: list[dict[str, Any]] = []
+    m_daily = re.search(r'<div[^>]*class="[^"]*points-daily[^"]*"[^>]*>(.*?)</ul>', html_text or "", re.S)
+    if m_daily:
+        d_blk = m_daily.group(1)
+        m_tot = re.search(r'class="points-daily-total"[^>]*>(.*?)</span>', d_blk, re.S)
+        if m_tot:
+            daily_growth_total = html_to_plain_text(m_tot.group(1))
+        for li in re.split(r'(?=<li[^>]*class="[^"]*points-daily-item)', d_blk)[1:]:
+            m_lbl = re.search(r'class="points-daily-label"[^>]*>(.*?)</span>', li, re.S)
+            m_num = re.search(r'class="points-daily-num"[^>]*>(.*?)</span>', li, re.S)
+            m_val = re.search(r'aria-valuenow="(\d+)"', li)
+            lbl_txt = html_to_plain_text(m_lbl.group(1)) if m_lbl else ""
+            num_txt = html_to_plain_text(m_num.group(1)) if m_num else ""
+            pct_val = int(m_val.group(1)) if m_val else 0
+            if lbl_txt:
+                daily_growth_items.append({"label": lbl_txt, "num": num_txt, "pct": pct_val})
+
+    return PointsPage(
+        entries=entries,
+        points=pts,
+        growth=grw,
+        total=len(entries),
+        level_progress_pct=level_progress_pct,
+        level_progress_note=level_progress_note,
+        daily_growth_total=daily_growth_total,
+        daily_growth_items=daily_growth_items,
+    )
 
 
 # ── Cookie Web Session Client ────────────────────────────────────
