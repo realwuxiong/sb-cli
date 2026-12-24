@@ -797,7 +797,7 @@ def _import_cookie_from_text(cfg: Config, raw_text: str, *, timeout: int = 15) -
     st = client.check_login_status()
     if st.logged_in and st.me:
         me = st.me
-        pts = f" · 🍪 {me.points} 烧饼" if me.points is not None else ""
+        pts = f" · {me.points} 烧饼" if me.points is not None else ""
         lv = f" Lv.{me.level}" if me.level is not None else ""
         print(paint(f"✓ Cookie 验证成功！欢迎回来，{me.username} (UID {me.uid}){lv}{pts}", Style.GREEN, Style.BOLD))
         return 0
@@ -959,7 +959,7 @@ def cmd_login(args: argparse.Namespace) -> int:
     client = SBClient(cfg, timeout=args.timeout)
     try:
         me = client.fetch_me()
-        print(paint(f"✓ 登录成功！欢迎回来，{me.username} (UID {me.uid}) · 🍪 {me.points if me.points is not None else '-'} 烧饼", Style.GREEN, Style.BOLD))
+        print(paint(f"✓ 登录成功！欢迎回来，{me.username} (UID {me.uid}) · {me.points if me.points is not None else '-'} 烧饼", Style.GREEN, Style.BOLD))
     except SBError:
         print(paint(f"✓ 令牌已保存到 {path}", Style.GREEN))
     return 0

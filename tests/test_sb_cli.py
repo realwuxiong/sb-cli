@@ -903,6 +903,67 @@ class TestCookieWebMode(unittest.TestCase):
             self.assertIn("已刷新", app.status_msg)
             self.assertEqual(m_fetch.call_count, 3)
 
+    def test_tui_home_total_pages_and_direct_offset_jump(self) -> None:
+        import base64
+        from sb_cli.parsers import TopicListPage, TopicSummary, UserBrief
+
+        def enc(off: int) -> str:
+            return base64.urlsafe_b64encode(f"o{off}".encode()).decode().rstrip("=")
+
+        app = SBApp(cfg=Config(image_protocol="none"))
+        seen_cursors: list[str] = []
+
+        def fake_fetch(**kw):
+            cur = kw.get("cursor", "")
+            seen_cursors.append(cur)
+            if cur == "":
+                return TopicListPage(
+                    topics=[TopicSummary(topic_id=1, title="P1", author=UserBrief(uid=1, username="a"))],
+                    total=12192,
+                    next_cursor=enc(30),
+                )
+            if cur == enc(2970):
+                return TopicListPage(
+                    topics=[TopicSummary(topic_id=100, title="P100", author=UserBrief(uid=1, username="a"))],
+                    total=12192,
+                    next_cursor=enc(3000),
+                )
+            if cur == enc(12180):
+                return TopicListPage(
+                    topics=[TopicSummary(topic_id=407, title="P407", author=UserBrief(uid=1, username="a"))],
+                    total=12192,
+                    next_cursor="",
+                )
+            raise AssertionError(f"Unexpected cursor: {cur!r}")
+
+        with mock.patch.object(app.client, "fetch_topics", side_effect=fake_fetch):
+            app.load_topic_list(reset_pages=True)
+            self.assertEqual(app._list_total_pages(), 407)
+            self.assertIn("第 1/407 页", app.status_msg)
+
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf), mock.patch(
+                "shutil.get_terminal_size", return_value=os.terminal_size((110, 24))
+            ):
+                app.render()
+            rendered = buf.getvalue()
+            self.assertIn("[1/407]", rendered)
+            self.assertIn("第 1/407 页", rendered)
+
+            # Direct O(1) jump to page 100 in a single fetch_topics call
+            app._execute_slash("/page 100")
+            self.assertEqual(app.list_page_idx, 99)
+            self.assertEqual(app.topics[0].title, "P100")
+            self.assertEqual(seen_cursors[-1], enc(2970))
+            self.assertIn("第 100/407 页", app.status_msg)
+
+            # Direct O(1) jump to last page via /last
+            app._execute_slash("/last")
+            self.assertEqual(app.list_page_idx, 406)
+            self.assertEqual(app.topics[0].title, "P407")
+            self.assertEqual(seen_cursors[-1], enc(12180))
+            self.assertEqual(len(seen_cursors), 3)
+
     def test_tui_status_view_single_back_and_clean_prompt(self) -> None:
         from sb_cli.client import LoginStatus
         from sb_cli.parsers import CheckinStatus, MeProfile, PointEntry, PointsPage, UserProfile

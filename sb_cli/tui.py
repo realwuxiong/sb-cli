@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import codecs
 import os
 import re
@@ -287,7 +288,7 @@ SLASH_COMMANDS: tuple[SlashCommand, ...] = (
     SlashCommand("/page", "/page <页码|last>", "跳转到指定页（首页列表 / 帖子回复翻页，同 /p）"),
     SlashCommand("/next", "/next", "下一页（同 /n）"),
     SlashCommand("/prev", "/prev", "上一页（同 /pr）"),
-    SlashCommand("/last", "/last", "跳到当前帖子最后一页回复"),
+    SlashCommand("/last", "/last", "跳到最后一页（首页列表 / 帖子回复）"),
     SlashCommand("/refresh", "/refresh", "刷新当前页面"),
     SlashCommand("/login", "/login [Cookie或cURL]", "粘贴浏览器 Copy as cURL 或 Cookie 立即登录"),
     SlashCommand("/logout", "/logout", "登出并清除本地 Cookie 与令牌"),
@@ -300,6 +301,23 @@ SLASH_COMMANDS: tuple[SlashCommand, ...] = (
     SlashCommand("/help", "/help", "显示快捷键与斜杠命令帮助"),
     SlashCommand("/exit", "/exit", "退出 sb-cli"),
 )
+
+
+def _encode_offset_cursor(offset: int) -> str:
+    if offset <= 0:
+        return ""
+    return base64.urlsafe_b64encode(f"o{offset}".encode("ascii")).decode("ascii").rstrip("=")
+
+
+def _is_offset_cursor(cursor: str) -> bool:
+    if not cursor:
+        return False
+    try:
+        pad = cursor + "=" * (-len(cursor) % 4)
+        dec = base64.urlsafe_b64decode(pad).decode("ascii")
+        return len(dec) >= 2 and dec[0] == "o" and dec[1:].isdigit()
+    except Exception:
+        return False
 
 
 def filter_slash_commands(prefix: str) -> list[SlashCommand]:
@@ -608,6 +626,8 @@ class SBApp:
         self.list_cursor_stack: list[str] = [""]  # cursor for each page (index 0 = page 1)
         self.list_page_idx: int = 0
         self.list_next_cursor: str = ""
+        self.list_total: int = 0
+        self.list_page_size: int = 30
         self.list_source: str = "api"
 
         # Align initial tab index if initial_forum provided
@@ -831,15 +851,43 @@ class SBApp:
                 self.unread_messages = st.me.unread_messages
         if not quiet:
             if st.logged_in and st.me:
-                pts = f"🍪 {st.me.points}" if st.me.points is not None else ""
+                pts = f"{st.me.points}饼" if st.me.points is not None else ""
                 self.set_status(f"已登录: {st.me.username} (UID {st.me.uid}) {pts}", "ok")
             else:
                 self.set_status(st.message or "访客模式", "warn")
+
+    def _list_total_pages(self) -> int:
+        if self.list_source == "api" and self.list_total > 0:
+            pages = max(1, (self.list_total + self.list_page_size - 1) // self.list_page_size)
+            return max(pages, self.list_page_idx + 1)
+        if not self.list_next_cursor and self.topics:
+            return self.list_page_idx + 1
+        return 0
+
+    def _list_page_label(self) -> str:
+        tp = self._list_total_pages()
+        return f"{self.list_page_idx + 1}/{tp}" if tp > 0 else f"{self.list_page_idx + 1}"
+
+    def _supports_direct_list_offset(self) -> bool:
+        if self.list_source != "api" or self.special_mode:
+            return False
+        cur = self.list_cursor_stack[self.list_page_idx] if 0 <= self.list_page_idx < len(self.list_cursor_stack) else ""
+        return _is_offset_cursor(self.list_next_cursor) or _is_offset_cursor(cur)
+
+    def _jump_list_to_page_offset(self, target_page: int) -> None:
+        target_idx = max(0, target_page - 1)
+        if target_idx >= len(self.list_cursor_stack):
+            self.list_cursor_stack = [_encode_offset_cursor(i * self.list_page_size) for i in range(target_idx + 1)]
+        else:
+            self.list_cursor_stack[target_idx] = _encode_offset_cursor(target_idx * self.list_page_size)
+        self.list_page_idx = target_idx
+        self.load_topic_list(reset_pages=False)
 
     def load_topic_list(self, *, reset_pages: bool = True, refresh: bool = False) -> None:
         if reset_pages:
             self.list_cursor_stack = [""]
             self.list_page_idx = 0
+            self.list_total = 0
         cur = self.list_cursor_stack[self.list_page_idx]
         if refresh and self._orig_termios is not None:
             if self.special_mode == "following":
@@ -860,6 +908,7 @@ class SBApp:
                     if page:
                         self.topics = page.topics
                         self.list_next_cursor = page.next_cursor
+                        self.list_total = 0
                         self.list_source = "search"
                         prefix = "已刷新 " if refresh else ""
                         tail = f" {now_ts}" if refresh else ""
@@ -873,12 +922,14 @@ class SBApp:
                     kw = self.search_keyword.lower()
                     self.topics = [t for t in page.topics if kw in t.title.lower() or kw in t.author.username.lower()]
                     self.list_next_cursor = page.next_cursor
+                    self.list_total = 0
                     self.list_source = "local-filter"
                     self.set_status(f"未登录，已筛选本页包含「{self.search_keyword}」的 {len(self.topics)} 条（登录可全站搜索）", "warn")
             elif self.special_mode == "following":
                 page = self.client.fetch_topics(following=True, cursor=cur)
                 self.topics = page.topics
                 self.list_next_cursor = page.next_cursor
+                self.list_total = 0
                 self.list_source = "following"
                 verb = "已刷新" if refresh else "已加载"
                 tail = f" {now_ts}" if refresh else ""
@@ -887,6 +938,7 @@ class SBApp:
                 page = self.client.fetch_topics(bookmarked=True, cursor=cur)
                 self.topics = page.topics
                 self.list_next_cursor = page.next_cursor
+                self.list_total = 0
                 self.list_source = "bookmarked"
                 verb = "已刷新" if refresh else "已加载"
                 tail = f" {now_ts}" if refresh else ""
@@ -897,21 +949,25 @@ class SBApp:
                     sort=self.sort_by,
                     kind=self.kind_filter,
                     cursor=cur,
+                    limit=self.list_page_size,
                 )
                 self.topics = page.topics
                 self.list_next_cursor = page.next_cursor
+                self.list_total = max(0, int(page.total or 0))
                 self.list_source = "api"
                 label = kind_label(self.kind_filter) if self.kind_filter else (forum_short(self.forum_filter) if self.forum_filter else "全部")
+                pg_lbl = self._list_page_label()
                 if refresh:
-                    self.set_status(f"已刷新 {label} · {sort_label(self.sort_by)} · 第 {self.list_page_idx + 1} 页（{len(self.topics)} 帖） {now_ts}", "ok")
+                    self.set_status(f"已刷新 {label} · {sort_label(self.sort_by)} · 第 {pg_lbl} 页（{len(self.topics)} 帖） {now_ts}", "ok")
                 else:
-                    self.set_status(f"{label} · {sort_label(self.sort_by)} · 第 {self.list_page_idx + 1} 页（{len(self.topics)} 帖）", "info")
+                    self.set_status(f"{label} · {sort_label(self.sort_by)} · 第 {pg_lbl} 页（{len(self.topics)} 帖）", "info")
         except SBError as exc:
             # Fallback to RSS when public API fails on home/forum
             if not self.special_mode and not self.kind_filter and not cur:
                 try:
                     self.topics = self.client.fetch_rss(forum=self.forum_filter)
                     self.list_next_cursor = ""
+                    self.list_total = 0
                     self.list_source = "rss"
                     self.set_status(f"API 暂不可用，已回退 RSS（{len(self.topics)} 帖）", "warn")
                 except SBError:
@@ -1084,7 +1140,7 @@ class SBApp:
         self.points_page = page
         self.points_scroll = 0
         self._push_view("points")
-        self.set_status(f"烧饼 🍪 {page.points} | 成长值 🚀 {page.growth}", "ok")
+        self.set_status(f"烧饼 {page.points} | 成长值 {page.growth}", "ok")
 
     def open_status(self) -> None:
         st = self.client.check_login_status()
@@ -1117,7 +1173,7 @@ class SBApp:
         self.status_scroll = 0
         self._push_view("status")
         if st.logged_in and st.me:
-            pts = f" 🍪{st.me.points}" if st.me.points is not None else ""
+            pts = f" {st.me.points}饼" if st.me.points is not None else ""
             lv = f" Lv.{st.me.level}" if st.me.level is not None else ""
             self.set_status(f"已登录: {st.me.username} (UID {st.me.uid}{lv}{pts})", "ok")
         else:
@@ -1805,7 +1861,7 @@ class SBApp:
             try:
                 st = self.client.do_checkin(message=arg)
                 if st.result and st.result.get("fresh"):
-                    self.set_status(f"签到成功！获得 🍪 +{st.result.get('total', 0)} 烧饼（连签 {st.streak} 天）", "ok")
+                    self.set_status(f"签到成功！获得 +{st.result.get('total', 0)} 烧饼（连签 {st.streak} 天）", "ok")
                 else:
                     self.set_status(f"今日已签到（连签 {st.streak} 天）", "ok")
             except ScopeError:
@@ -1904,7 +1960,17 @@ class SBApp:
         if self.view == "post" and self.current_topic:
             self.open_topic(self.current_topic.topic_id, reset_pages=False, scroll_to_bottom=True)
             return
-        self.set_status("当前页面不支持 /last（帖子详情页可用 /last 跳至末页）。", "warn")
+        if self.view == "list":
+            total_pages = self._list_total_pages()
+            if self._supports_direct_list_offset() and total_pages > 0:
+                if self.list_page_idx + 1 == total_pages:
+                    self.set_status(f"当前已在最后一页（第 {total_pages}/{total_pages} 页）。", "info")
+                    return
+                self._jump_list_to_page_offset(total_pages)
+                return
+            self.set_status("当前列表未提供总页数，暂不支持直接跳末页（可用 /next 或 /page <页码> 翻页）。", "warn")
+            return
+        self.set_status("当前页面不支持 /last（首页列表和帖子详情页可用）。", "warn")
 
     def _handle_page_cmd(self, arg: str) -> None:
         raw = (arg or "").strip().lower()
@@ -1929,6 +1995,20 @@ class SBApp:
         target_idx = target_page - 1
 
         if self.view == "list":
+            total_pages = self._list_total_pages()
+            if self._supports_direct_list_offset():
+                clamped = False
+                if total_pages > 0 and target_page > total_pages:
+                    target_page = total_pages
+                    target_idx = target_page - 1
+                    clamped = True
+                if target_idx == self.list_page_idx:
+                    self.set_status(f"当前已在第 {self._list_page_label()} 页。", "info")
+                    return
+                self._jump_list_to_page_offset(target_page)
+                if clamped:
+                    self.set_status(f"最多 {total_pages} 页，已跳至第 {self._list_page_label()} 页（{len(self.topics)} 帖）", "info")
+                return
             if target_idx == self.list_page_idx:
                 self.set_status(f"当前已在第 {target_page} 页。", "info")
                 return
@@ -2185,9 +2265,9 @@ class SBApp:
         elif self.view == "list" and self.special_mode == "search":
             left_plain = f" ‹ 返回 │ 搜索：{truncate_display(self.search_keyword, 16)} "
         elif self.view != "list":
-            left_plain = " ‹ 返回 │ 🍪 烧饼论坛 sb.sb "
+            left_plain = " ‹ 返回 │ 烧饼论坛 sb.sb "
         else:
-            left_plain = " 🍪 烧饼论坛 sb.sb "
+            left_plain = " 烧饼论坛 sb.sb "
 
         with self._bg_lock:
             st = self.login_status
@@ -2201,7 +2281,7 @@ class SBApp:
         if st.logged_in and st.me:
             me = st.me
             lv_s = f"Lv.{me.level}" if me.level is not None else ""
-            pts_s = f"🍪{me.points}" if me.points is not None else ""
+            pts_s = f"{me.points}饼" if me.points is not None else ""
             right_items.append((f"{t.green}{BOLD}{me.username}{RESET} {t.accent}{lv_s}{RESET} {t.yellow}{pts_s}{RESET}", "cmd", "/status"))
             notif_lbl = f"{t.red}{BOLD}🔔{u_n}未读{RESET}" if u_n > 0 else f"{t.muted}🔔通知{RESET}"
             right_items.append((notif_lbl, "notify", "all"))
@@ -2237,10 +2317,14 @@ class SBApp:
         if self.view == "list":
             sort_btn = f"[{sort_label(self.sort_by)}]"
             prev_btn = "[‹上页]" if self.list_page_idx > 0 else ""
+            total_pages = self._list_total_pages()
+            page_btn = f"[{self._list_page_label()}]" if (total_pages > 1 or self.list_page_idx > 0 or self.list_next_cursor) else ""
             next_btn = "[下页›]" if self.list_next_cursor else ""
             right_ctrl_items: list[tuple[str, str, Any]] = [(f"{t.accent}{sort_btn}{RESET}", "cmd", "/sort")]
             if prev_btn:
                 right_ctrl_items.append((f"{t.blue}{prev_btn}{RESET}", "cmd", "/prev"))
+            if page_btn:
+                right_ctrl_items.append((f"{t.muted}{page_btn}{RESET}", "popup", "/page"))
             if next_btn:
                 right_ctrl_items.append((f"{t.blue}{next_btn}{RESET}", "cmd", "/next"))
             right_ctrl_str = " ".join(x[0] for x in right_ctrl_items) + " "
@@ -2449,7 +2533,7 @@ class SBApp:
             op_prefix = "只看楼主  " if self.post_only_op else ""
             extra_right = f"{op_prefix}滚动 {pct}%  第 {self.post_page_idx + 1} 页"
         elif self.view == "list" and self.topics:
-            extra_right = f"第 {self.list_page_idx + 1} 页 · {self.list_sel + 1}/{len(self.topics)}"
+            extra_right = f"第 {self._list_page_label()} 页 · {self.list_sel + 1}/{len(self.topics)}"
         elif self.view == "image_viewer" and self._viewer_images:
             extra_right = f"图片 {self._viewer_idx + 1}/{len(self._viewer_images)}"
 
@@ -2797,7 +2881,7 @@ class SBApp:
         else:
             stats = f"主题 {u.topic_count} | 回帖 {u.reply_count} | 关注 {u.following_count} | 粉丝 {u.follower_count}"
             if u.points is not None:
-                stats += f" | 烧饼 🍪{u.points}"
+                stats += f" | 烧饼 {u.points}"
             if u.growth is not None:
                 stats += f" | 成长值 🚀{u.growth}"
             lines.append(f" {t.muted}{stats}{RESET}")
@@ -2929,7 +3013,7 @@ class SBApp:
         if not p:
             return [f" {t.muted}（暂无烧饼明细）{RESET}"]
         lines: list[str] = [
-            f" {t.yellow}{BOLD}🍪 当前烧饼: {p.points}{RESET}   {t.accent}🚀 成长值: {p.growth}{RESET}   {t.muted}(共 {p.total} 条记录){RESET}",
+            f" {t.yellow}{BOLD}当前烧饼: {p.points}{RESET}   {t.accent}成长值: {p.growth}{RESET}   {t.muted}(共 {p.total} 条记录){RESET}",
             f" {t.divider}{'─' * max(20, cols - 2)}{RESET}",
         ]
         for e in p.entries:
@@ -2937,7 +3021,7 @@ class SBApp:
             col = t.green if e.points > 0 else (t.red if e.points < 0 else t.muted)
             ts = format_abs_time(e.created_ts, e.created_at[:16])
             note = f" · {e.note}" if e.note else ""
-            lines.append(f"  {t.muted}{pad_display(ts, 16)}{RESET}  {col}{BOLD}{pad_display(sp, 6, 'right')} 🍪{RESET}  {e.reason_label}{t.muted}{note} (余 {e.balance_points}){RESET}")
+            lines.append(f"  {t.muted}{pad_display(ts, 16)}{RESET}  {col}{BOLD}{pad_display(sp, 6, 'right')} 饼{RESET}  {e.reason_label}{t.muted}{note} (余 {e.balance_points}){RESET}")
         max_s = max(0, len(lines) - height)
         self.points_scroll = max(0, min(self.points_scroll, max_s))
         return lines[self.points_scroll : self.points_scroll + height]
@@ -3042,7 +3126,7 @@ class SBApp:
             cur_pts = pts_page.points if (pts_page and pts_page.points) else (me.points or 0)
             cur_grw = pts_page.growth if (pts_page and pts_page.growth) else (me.growth or 0)
             lines.append(
-                f"    核心积分 : {t.yellow}{BOLD}🍪 {cur_pts} 烧饼{RESET}    "
+                f"    核心积分 : {t.yellow}{BOLD}{cur_pts} 烧饼{RESET}    "
                 f"{t.accent}{BOLD}🚀 {cur_grw} 成长值{RESET}"
             )
             w = me.wallets or {}
@@ -3102,7 +3186,7 @@ class SBApp:
                     note = f" · {e.note}" if e.note else ""
                     row_txt = (
                         f"    {t.muted}{pad_display(ts, 16)}{RESET}  "
-                        f"{col}{BOLD}{pad_display(sp, 6, 'right')} 🍪{RESET}  "
+                        f"{col}{BOLD}{pad_display(sp, 6, 'right')} 饼{RESET}  "
                         f"{e.reason_label}{t.muted}{note} (余 {e.balance_points}){RESET}"
                     )
                     lines.append(row_txt)
