@@ -293,8 +293,9 @@ def _render_reply_block(
             lit_part = f" {paint(f'💡{sr.light_count}', Style.YELLOW)}" if sr.light_count > 0 else ""
             sub_t = format_relative_time(sr.created_ts, sr.created_at[:16])
             body_one = " ".join((sr.body_md or "").splitlines()).strip()
+            sub_uid = f" {paint(f'(UID {sr.author.uid})', Style.GRAY)}" if sr.author.uid else ""
             lines.append(
-                f"    │ {sub_fl} {paint(sr.author.username, Style.GREEN)}{op_part}{to_part}: "
+                f"    │ {sub_fl} {paint(sr.author.username, Style.GREEN)}{sub_uid}{op_part}{to_part}: "
                 f"{body_one}{lit_part} {paint(sub_t, Style.DIM)}"
             )
         if r.box.total > len(r.box.replies):

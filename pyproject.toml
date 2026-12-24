@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sb-cli"
-version = "0.2.8"
+version = "0.2.9"
 description = "A lightweight CLI & full-screen TUI client for sb.sb (烧饼论坛)"
 readme = "README.md"
 requires-python = ">=3.10"

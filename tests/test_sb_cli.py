@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import tempfile
 import time
 import unittest
@@ -744,18 +745,69 @@ class TestCookieWebMode(unittest.TestCase):
         with mock.patch("sys.stdout", buf), mock.patch("shutil.get_terminal_size", return_value=os.terminal_size((120, 36))):
             app.render()
         out = buf.getvalue()
-        self.assertIn("‹ 返回 │ 账号状态与个人详情", out)
-        self.assertNotIn("[←返回]", out)
-        self.assertNotIn("sb>", out)
-        self.assertIn("MrBurger", out)
-        self.assertIn("Lv.34 资深创作者", out)
-        self.assertIn("距离 Lv.35 内容能手", out)
-        self.assertIn("104600", out)
-        self.assertIn("18996", out)
-        self.assertIn("4333", out)
-        self.assertIn("连续签到 7 天", out)
-        self.assertIn("69 / 279", out)
-        self.assertIn("连签7天", out)
+        plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", out)
+        self.assertIn("‹ 返回 │ 账号状态与个人详情", plain)
+        self.assertNotIn("[←返回]", plain)
+        self.assertNotIn("sb>", plain)
+        self.assertIn("MrBurger", plain)
+        self.assertIn("Lv.34 资深创作者", plain)
+        self.assertIn("距离 Lv.35 内容能手", plain)
+        self.assertIn("104600", plain)
+        self.assertIn("18996", plain)
+        self.assertIn("4333", plain)
+        self.assertIn("连续签到 7 天", plain)
+        self.assertIn("69 / 279", plain)
+        self.assertIn("连签7天", plain)
+        self.assertIn("╭─ 账号状态与个人详情", plain)
+        self.assertIn("│ › ", plain)
+        self.assertIn("╰─", plain)
+
+    def test_tui_post_replies_show_uid_and_boxed_input(self) -> None:
+        from sb_cli.parsers import FloorBox, ReplyItem, TopicDetail, UserBrief
+        from sb_cli.tui import SBApp
+
+        app = SBApp(cfg=Config())
+        app.current_topic = TopicDetail(
+            topic_id=30029,
+            title="测试评论展示 UID",
+            forum_slug="tech",
+            forum_name="技术",
+            author=UserBrief(uid=1, username="Showfom", level=30),
+            body_md="正文内容",
+            reply_count=2,
+            replies=[
+                ReplyItem(
+                    id=501230,
+                    no=1,
+                    author=UserBrief(uid=696, username="thunnny", level=50),
+                    body_md="一楼回复",
+                    box=FloorBox(
+                        total=1,
+                        replies=[
+                            ReplyItem(
+                                id=501231,
+                                no=2,
+                                author=UserBrief(uid=153, username="DoDo", level=23),
+                                to_user=UserBrief(uid=696, username="thunnny"),
+                                body_md="楼中楼回复",
+                            )
+                        ],
+                    ),
+                )
+            ],
+        )
+        app.view = "post"
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf), mock.patch("shutil.get_terminal_size", return_value=os.terminal_size((110, 32))):
+            app.render()
+        out = buf.getvalue()
+        plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", out)
+        self.assertIn("thunnny (UID 696) Lv.50", plain)
+        self.assertIn("DoDo (UID 153)", plain)
+        self.assertIn("╭─ 输入回复直接回车发送，或输入 / 命令", plain)
+        self.assertIn("│ › 说点什么...", plain)
+        self.assertIn("点击楼层/Tab @回复", plain)
+        self.assertNotIn("sb>", plain)
 
 
 if __name__ == "__main__":

@@ -1933,6 +1933,8 @@ class SBApp:
 
         def _append_reply(r: ReplyItem, badge: str = "") -> None:
             _add(RenderedLine(f"{t.divider}  {'─' * max(16, width - 4)}{RESET}"))
+            uid_s = f" {t.muted}(UID {r.author.uid}){RESET}" if r.author.uid else ""
+            lv_s = f" {t.accent}Lv.{r.author.level}{RESET}" if r.author.level is not None else ""
             op_s = f" {t.magenta}[楼主]{RESET}" if r.is_op else ""
             lit_s = f" {t.yellow}💡{r.light_count}{RESET}" if r.light_count > 0 else ""
             dev_s = f" {t.muted}来自 {r.device}{RESET}" if r.device else ""
@@ -1940,7 +1942,7 @@ class SBApp:
             ts = format_relative_time(r.created_ts, r.created_at[:16])
             _add(
                 RenderedLine(
-                    f"  {t.magenta}{BOLD}#{r.no}{RESET}{bdg} {t.green}{BOLD}{r.author.username}{RESET}{op_s} "
+                    f"  {t.magenta}{BOLD}#{r.no}{RESET}{bdg} {t.green}{BOLD}{r.author.username}{RESET}{uid_s}{lv_s}{op_s} "
                     f"{t.muted}{ts}{RESET}{lit_s}{dev_s}"
                 ),
                 ("select_floor", (r.no, r.author.username)),
@@ -1948,11 +1950,12 @@ class SBApp:
             _add_md_lines(render_markdown_lines(r.body_md or "", max(30, width - 2), palette=pal, indent="    ", images=r.images), 4)
             if r.box and r.box.replies:
                 for sr in r.box.replies:
+                    s_uid = f" {t.muted}(UID {sr.author.uid}){RESET}" if sr.author.uid else ""
                     to_s = f" → {t.accent}{sr.to_user.username}{RESET}" if sr.to_user else ""
                     s_op = f" {t.magenta}[楼主]{RESET}" if sr.is_op else ""
                     s_lit = f" {t.yellow}💡{sr.light_count}{RESET}" if sr.light_count else ""
                     s_body = " ".join((sr.body_md or "").splitlines()).strip()
-                    line = f"      {t.divider}│{RESET} {t.magenta}#{sr.no}{RESET} {t.green}{sr.author.username}{RESET}{s_op}{to_s}: {s_body}{s_lit}"
+                    line = f"      {t.divider}│{RESET} {t.magenta}#{sr.no}{RESET} {t.green}{sr.author.username}{RESET}{s_uid}{s_op}{to_s}: {s_body}{s_lit}"
                     _add(RenderedLine(line), ("select_floor", (sr.no, sr.author.username)))
                 if r.box.total > len(r.box.replies):
                     more = r.box.total - len(r.box.replies)
@@ -2206,8 +2209,8 @@ class SBApp:
         if popup_cmds:
             self.popup_sel = max(0, min(self.popup_sel, len(popup_cmds) - 1))
 
-        # Body area: rows 4 .. rows - 3 - popup_rows
-        footer_rows = 3  # divider + status + input
+        # Body area: rows 4 .. rows - 5 - popup_rows
+        footer_rows = 5  # status line + 3-row input box + footer hint
         body_height = max(4, rows - 3 - footer_rows - popup_rows)
 
         body_lines = self._render_body_lines(cols, body_height)
@@ -2232,39 +2235,16 @@ class SBApp:
                 frame.append(line)
                 self._click_regions.append(_ClickRegion(row_num, 1, cols, "popup", sc.cmd))
 
-        # Footer divider
-        frame.append(f"{t.divider}{'─' * cols}{RESET}")
+        # Status line (with icon + scroll/page indicator on right)
+        frame.append(self._render_status_line(cols, body_height))
 
-        # Status bar
-        lvl_col = {"ok": t.green, "warn": t.yellow, "err": t.red}.get(self.status_level, t.muted)
-        st_txt = truncate_display(self.status_msg, cols - 2)
-        frame.append(f" {lvl_col}{st_txt}{RESET}")
+        # 3-row rounded input box (NodeSeek-CLI style)
+        input_box_lines, cursor_col = self._render_input_box(cols)
+        input_mid_row = len(frame) + 2  # 1-based row of the middle input line
+        frame.extend(input_box_lines)
 
-        # Input prompt row
-        if self.awaiting_login_paste:
-            prompt_lbl = " 粘贴cURL/Cookie › "
-        elif self.view == "post" and self.current_topic:
-            prompt_lbl = " 回复 › "
-        elif self.view == "dm" and self.current_dm:
-            prompt_lbl = " 私信 › "
-        else:
-            prompt_lbl = " › "
-        max_in_w = max(10, cols - display_width(prompt_lbl) - 2)
-        shown_in = truncate_display(self.input_buf, max_in_w) if display_width(self.input_buf) > max_in_w else self.input_buf
-        placeholder = ""
-        if not self.input_buf:
-            if self.awaiting_login_paste:
-                ph_raw = "直接粘贴浏览器 Copy as cURL (bash) 或 Cookie，回车确认（Esc 取消）"
-            elif self.view == "post":
-                ph_raw = "输入回复回车发送，按 Tab 选楼层，或输入 / 命令..."
-            elif self.view == "dm":
-                ph_raw = "输入私信内容回车发送，或 Esc 返回..."
-            elif self.view != "list":
-                ph_raw = "↑↓ / 滚轮滚动 · 输入 / 弹出命令菜单 · Esc 返回"
-            else:
-                ph_raw = "Enter 打开选中帖 · 输入关键词搜索 · 输入 / 弹出命令菜单"
-            placeholder = f"{t.muted}{truncate_display(ph_raw, max_in_w)}{RESET}"
-        frame.append(f"{t.accent}{BOLD}{prompt_lbl}{RESET}{shown_in}{placeholder}")
+        # Bottom shortcut hint line
+        frame.append(self._render_footer_hint(cols))
 
         # Assemble screen with absolute row addressing so raw-mode tty never staircases
         buf: list[str] = ["\x1b[?2026h\x1b[?25l\x1b[?7l"]
@@ -2280,17 +2260,184 @@ class SBApp:
                 line_txt = line_txt.replace("\r", "").replace("\n", " ")
             buf.append(f"\x1b[{row_idx};1H{line_txt}{RESET}\x1b[K")
 
-        cursor_col = display_width(prompt_lbl) + display_width(self.input_buf[: self.input_cursor]) + 1
+        cursor_row = min(rows, max(1, input_mid_row))
         cursor_col = min(cols, max(1, cursor_col))
         # End DECSET 2026 BEFORE emitting native terminal graphics (required by iTerm2/Kitty/Sixel!)
         buf.append("\x1b[?7h\x1b[?2026l")
         for g_row, g_col, g_payload in self._frame_graphics:
             buf.append(f"\x1b[{g_row};{g_col}H{g_payload}")
-        buf.append(f"\x1b[{rows};{cursor_col}H\x1b[?25h")
+        buf.append(f"\x1b[{cursor_row};{cursor_col}H\x1b[?25h")
 
         sys.stdout.write("".join(buf))
         sys.stdout.flush()
         self._had_graphics_last_frame = bool(self._frame_graphics)
+
+    def _render_status_line(self, cols: int, body_height: int) -> str:
+        t = self.theme
+        icon_map = {
+            "ok": (t.green, "✓"),
+            "warn": (t.yellow, "▲"),
+            "err": (t.red, "✗"),
+            "info": (t.muted, "•"),
+        }
+        color, icon = icon_map.get(self.status_level, (t.muted, "•"))
+        extra_right = ""
+        if self.view == "post" and self.current_topic is not None and self._post_lines_cache:
+            total = len(self._post_lines_cache)
+            max_sc = max(1, total - body_height)
+            pct = 100 if total <= body_height else int(min(100, (self.post_scroll / max_sc) * 100))
+            op_prefix = "只看楼主  " if self.post_only_op else ""
+            extra_right = f"{op_prefix}滚动 {pct}%  第 {self.post_page_idx + 1} 页"
+        elif self.view == "list" and self.topics:
+            extra_right = f"第 {self.list_page_idx + 1} 页 · {self.list_sel + 1}/{len(self.topics)}"
+        elif self.view == "image_viewer" and self._viewer_images:
+            extra_right = f"图片 {self._viewer_idx + 1}/{len(self._viewer_images)}"
+
+        right_w = display_width(extra_right)
+        left_avail = max(12, cols - right_w - 4)
+        left_txt = truncate_display(f" {icon} {self.status_msg}", left_avail)
+        pad = max(1, cols - display_width(left_txt) - right_w - 1)
+        return f"{color}{left_txt}{RESET}{' ' * pad}{t.muted}{extra_right}{RESET}"
+
+    def _render_input_box(self, cols: int) -> tuple[list[str], int]:
+        t = self.theme
+        inner_w = max(16, cols - 2)
+        if self.awaiting_login_paste:
+            title = " 粘贴 Cookie 或 Copy as cURL 后回车保存 "
+            right_tag = " [Esc 取消] "
+            placeholder = "直接粘贴浏览器 Copy as cURL (bash) 或 Cookie 命令..."
+        elif self.view == "post":
+            has_imgs = self.current_topic is not None and bool(self.current_topic.images)
+            title = " 输入回复直接回车发送，或输入 / 命令 "
+            right_tag = " [Tab 选楼层 · /img 看图 · ←→ 翻页] " if has_imgs else " [Tab 选楼层 · ←→ 翻页] "
+            placeholder = (
+                "说点什么...（或输入 /op /floor /vote /bookmark /img /back）"
+                if has_imgs
+                else "说点什么...（或输入 /op /floor /vote /bookmark /next /back）"
+            )
+        elif self.view == "dm":
+            if self.current_dm and (self.current_dm.blocked or not self.current_dm.can_send):
+                title = " 私信对话（当前只读） "
+                right_tag = " [↑↓ 滚动 · Esc 返回] "
+                placeholder = "当前会话无法发送新消息，输入 / 命令或按 Esc 返回..."
+            else:
+                title = " 输入私信内容直接回车发送，或输入 / 命令 "
+                right_tag = " [↑↓ 滚动 · Esc 返回] "
+                placeholder = "输入要发送的私信内容..."
+        elif self.view == "notify":
+            bell_s = "开" if self.cfg.notify_bell else "关"
+            title = f" 通知中心（响铃提醒:{bell_s} · /notify bell 切换） "
+            right_tag = " [←→ 切分类 · Enter 打开 · /notify read 已读] "
+            placeholder = "Enter 打开帖子/私信 · /notify read 全部已读 · 输入 / 命令..."
+        elif self.view == "image_viewer":
+            title = " 原生高清图片预览 "
+            right_tag = " [←→ 切图 · Esc/右键 返回] "
+            placeholder = "按 ←/→ 切换图片，输入 /img kitty|iterm2|sixel 切换协议，Esc 返回帖子..."
+        elif self.view == "status":
+            title = " 账号状态与个人详情（↑↓/滚轮 滚动） "
+            right_tag = " [Ctrl+R 刷新 · /points 明细 · Esc 返回] "
+            placeholder = "输入 / 命令（如 /points /bookmarks /following /notify /logout），或 Esc 返回..."
+        elif self.view == "points":
+            title = " 烧饼明细（↑↓/滚轮 滚动） "
+            right_tag = " [Ctrl+R 刷新 · /status 详情 · Esc 返回] "
+            placeholder = "按 ↑↓ / 滚轮 查看烧饼收支流水，或输入 / 命令..."
+        elif self.view == "user":
+            title = " 用户主页（←→ 切换主题/回帖） "
+            right_tag = " [←→ 切标签 · 点击打开 · Esc 返回] "
+            placeholder = "点击主题/回帖打开 · /dm <UID> 发私信 · 输入 / 命令..."
+        elif self.view == "floor":
+            title = " 楼中楼展开（↑↓/滚轮 滚动） "
+            right_tag = " [↑↓ 滚动 · Esc 返回帖子] "
+            placeholder = "按 ↑↓ / 滚轮 浏览楼中楼，或输入 / 命令、Esc 返回..."
+        elif self.view == "help":
+            title = " 帮助说明（↑↓/滚轮 滚动） "
+            right_tag = " [↑↓ 滚动 · Esc 返回] "
+            placeholder = "按 ↑↓ / 滚轮 滑动查看全部命令，或直接输入 / 命令..."
+        else:
+            title = " 输入 / 命令，或直接输入关键词搜索 "
+            right_tag = " [↑↓ 选帖 · ←→ 切版块] "
+            placeholder = "输入 / 查看命令菜单，或按 Enter 打开当前选中帖子..."
+
+        title_w = display_width(title)
+        tag_w = display_width(right_tag)
+        if title_w + tag_w + 3 > inner_w:
+            right_tag = ""
+            tag_w = 0
+        if title_w + 3 > inner_w:
+            title = truncate_display(title, max(8, inner_w - 3))
+            title_w = display_width(title)
+        dash_len = max(1, inner_w - title_w - tag_w - 1)
+        border_color = t.yellow if self.awaiting_login_paste else t.accent
+        top = (
+            f"{border_color}╭─{BOLD}{title}{RESET}{border_color}{'─' * dash_len}"
+            f"{t.muted}{right_tag}{border_color}╮{RESET}"
+        )
+
+        prompt_str = " › "
+        prompt_w = display_width(prompt_str)
+        text_box_w = max(8, inner_w - prompt_w - 1)
+
+        if not self.input_buf:
+            shown = f"{t.muted}{pad_display(placeholder, text_box_w)}{RESET}"
+            cursor_col = 1 + prompt_w + 1
+        else:
+            prefix = self.input_buf[: self.input_cursor]
+            prefix_w = display_width(prefix)
+            start_idx = 0
+            if prefix_w > text_box_w - 1:
+                acc = 0
+                start_idx = self.input_cursor
+                while start_idx > 0:
+                    cw = char_width(self.input_buf[start_idx - 1])
+                    if acc + cw > text_box_w - 2:
+                        break
+                    acc += cw
+                    start_idx -= 1
+
+            vis_chars: list[str] = []
+            vis_w = 0
+            for ch in self.input_buf[start_idx:]:
+                cw = char_width(ch)
+                if vis_w + cw > text_box_w:
+                    break
+                vis_chars.append(ch)
+                vis_w += cw
+            vis_text = "".join(vis_chars)
+            pad_right = max(0, text_box_w - vis_w)
+            vis_prefix_w = display_width(self.input_buf[start_idx : self.input_cursor])
+            text_color = t.yellow if self.input_buf.startswith("/") else t.text
+            shown = f"{text_color}{vis_text}{RESET}{' ' * pad_right}" if text_color else f"{vis_text}{' ' * pad_right}"
+            cursor_col = 1 + prompt_w + vis_prefix_w + 1
+
+        mid = f"{border_color}│{RESET}{t.accent}{BOLD}{prompt_str}{RESET}{shown} {border_color}│{RESET}"
+        bot = f"{border_color}╰{'─' * inner_w}╯{RESET}"
+        return [top, mid, bot], cursor_col
+
+    def _render_footer_hint(self, cols: int) -> str:
+        t = self.theme
+        if self.awaiting_login_paste:
+            hint = " 直接粘贴 Cookie 或 Copy as cURL  Enter 保存并验证  Esc 取消"
+        elif self.view == "image_viewer":
+            hint = " ←→ 切换图片  /img kitty|iterm2|sixel|auto|none 切协议  Esc/右键 返回帖子"
+        elif self.view == "post":
+            hint = " 点击图片预览  点击楼层/Tab @回复  ↑↓/滚轮 滚动  ←→ 翻页  Enter 发回复  Esc/右键 返回"
+        elif self.view == "notify":
+            hint = " 单击选中·双击/Enter 打开  ←→ 切分类  点击[✓全部已读]  Ctrl+R 刷新  Esc/右键 返回"
+        elif self.view == "user":
+            hint = " 点击主题/回帖打开  ←→ 切换主题↔回帖  ↑↓/滚轮 滚动  /dm <UID> 私信  Esc/右键 返回"
+        elif self.view == "dm":
+            hint = " ↑↓/滚轮 滚动对话  输入文字回车发送私信  Ctrl+R 刷新  Esc/右键 返回"
+        elif self.view == "status":
+            hint = " ↑↓/滚轮 滚动详情  点击顶部快捷按钮跳转  /points 烧饼明细  Ctrl+R 刷新  Esc/右键 返回"
+        elif self.view == "points":
+            hint = " ↑↓/滚轮 滚动流水  /status 个人详情  Ctrl+R 刷新  Esc/右键 返回"
+        elif self.view == "floor":
+            hint = " ↑↓/滚轮/PgUp/PgDn 滚动楼中楼  Esc/右键 返回帖子"
+        elif self.view == "help":
+            hint = " ↑↓/滚轮 滚动  / 命令菜单  Esc/右键 返回"
+        else:
+            hint = " 单击选帖·双击/Enter 打开  点击版块/排序/翻页  /status 个人详情  / 命令菜单  Ctrl+C 退出"
+        return f"{t.muted}{truncate_display(hint, cols)}{RESET}"
 
     def _render_body_lines(self, cols: int, height: int) -> list[str]:
         t = self.theme
@@ -2452,11 +2599,13 @@ class SBApp:
             f" {t.divider}{'─' * max(20, cols - 2)}{RESET}",
         ]
         for r in box.replies:
+            uid_s = f" {t.muted}(UID {r.author.uid}){RESET}" if r.author.uid else ""
+            lv_s = f" {t.accent}Lv.{r.author.level}{RESET}" if r.author.level is not None else ""
             to_s = f" → {t.accent}{r.to_user.username}{RESET}" if r.to_user else ""
             op_s = f" {t.magenta}[楼主]{RESET}" if r.is_op else ""
             lit_s = f" {t.yellow}💡{r.light_count}{RESET}" if r.light_count else ""
             ts = format_relative_time(r.created_ts, r.created_at[:16])
-            lines.append(f"  {t.magenta}{BOLD}#{r.no}{RESET} {t.green}{r.author.username}{RESET}{op_s}{to_s} {t.muted}{ts}{RESET}{lit_s}")
+            lines.append(f"  {t.magenta}{BOLD}#{r.no}{RESET} {t.green}{r.author.username}{RESET}{uid_s}{lv_s}{op_s}{to_s} {t.muted}{ts}{RESET}{lit_s}")
             for rl in render_markdown_lines(r.body_md or "", max(30, cols - 4), palette=pal, indent="    "):
                 lines.append(rl.text)
         max_s = max(0, len(lines) - height)
