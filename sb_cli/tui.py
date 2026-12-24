@@ -38,14 +38,18 @@ from sb_cli.config import (
     save_list_cache,
 )
 from sb_cli.images import (
+    EncodedImage,
     ImageRenderError,
     SUPPORTED_PROTOCOLS,
     clear_kitty_images,
     detect_image_protocol,
     encode_image_for_protocol,
+    encode_image_with_metrics,
     fetch_image,
     has_pillow,
+    parse_image_probe_reply,
     protocol_display_name,
+    terminal_probe_sequences,
 )
 from sb_cli.markdown_render import (
     MarkdownPalette,
@@ -498,6 +502,9 @@ class _TerminalInput:
 
     @staticmethod
     def _map_escape_seq(seq: bytes) -> tuple[str, Any] | None:
+        if seq.startswith(b"\x1b[?") and seq.endswith(b"c"):
+            return ("da1", seq.decode("ascii", errors="ignore"))
+
         if seq.startswith(b"\x1b[<"):
             try:
                 is_press = seq.endswith(b"M")
@@ -655,6 +662,20 @@ class SBApp:
         self._last_click_topic: tuple[int, float] = (-1, 0.0)
         self._last_click_notify: tuple[int, float] = (-1, 0.0)
         self._post_line_actions: list[tuple[str, Any] | None] = []
+        self._post_inline_slots: list[tuple[int, int, EncodedImage]] = []  # (line_idx, col, encoded)
+        self._frame_graphics: list[tuple[int, int, str]] = []  # (screen_row, screen_col, payload)
+        self._had_graphics_last_frame: bool = False
+        self._clear_graphics_next_frame: bool = False
+        self._probed_image_protocol: str | None = None
+        self._inline_images: dict[tuple[str, str, int, int], EncodedImage] = {}
+        self._inline_image_loading: set[tuple[str, str, int, int]] = set()
+        self._inline_image_errors: dict[tuple[str, str], str] = {}
+        self._inline_img_sem = threading.Semaphore(3)
+        self._viewer_images: list[PostImage] = []
+        self._viewer_idx: int = 0
+        self._viewer_encoded: EncodedImage | None = None
+        self._viewer_error: str = ""
+        self._viewer_loading: bool = False
         self._orig_termios: Any = None
         self._initial_topic = initial_topic
 
@@ -706,12 +727,76 @@ class SBApp:
         if self.view != new_view:
             self.view_stack.append(self.view)
             self.view = new_view
+            self._clear_graphics_next_frame = True
 
     def _go_back(self) -> None:
         if self.view_stack:
             self.view = self.view_stack.pop()
         else:
             self.view = "list"
+        self._clear_graphics_next_frame = True
+
+    def _effective_image_protocol(self) -> str:
+        return detect_image_protocol(
+            self.cfg.effective_image_protocol(),
+            probed=self._probed_image_protocol,
+        )
+
+    def _inline_image_box(self, cols: int | None = None, rows: int | None = None) -> tuple[int, int]:
+        tc, tr = shutil.get_terminal_size((100, 30))
+        w = max(60, cols if cols is not None else tc)
+        h = max(16, rows if rows is not None else tr)
+        max_cols = max(24, min(68, w - 8))
+        max_rows = max(4, min(14, h - 10))
+        return max_cols, max_rows
+
+    def _prefetch_post_inline_images(self, detail: TopicDetail | None = None) -> None:
+        target = detail or self.current_topic
+        if not target or not target.images:
+            return
+        proto = self._effective_image_protocol()
+        if proto == "none":
+            return
+        max_cols, max_rows = self._inline_image_box()
+        for img in target.images[:12]:
+            key = (img.url, proto, max_cols, max_rows)
+            err_key = (img.url, proto)
+            with self._bg_lock:
+                if key in self._inline_images or key in self._inline_image_loading or err_key in self._inline_image_errors:
+                    continue
+                self._inline_image_loading.add(key)
+
+            def _worker(
+                im: PostImage = img,
+                k: tuple[str, str, int, int] = key,
+                ek: tuple[str, str] = err_key,
+                pr: str = proto,
+                mc: int = max_cols,
+                mr: int = max_rows,
+            ) -> None:
+                with self._inline_img_sem:
+                    try:
+                        fetched = fetch_image(im.url, self.cfg, timeout=15)
+                        enc = encode_image_with_metrics(
+                            fetched,
+                            pr,
+                            max_cols=mc,
+                            max_rows=mr,
+                            filename=im.label(),
+                        )
+                        with self._bg_lock:
+                            self._inline_images[k] = enc
+                            self._inline_image_errors.pop(ek, None)
+                        self._needs_redraw.set()
+                    except ImageRenderError as exc:
+                        with self._bg_lock:
+                            self._inline_image_errors[ek] = str(exc)
+                        self._needs_redraw.set()
+                    finally:
+                        with self._bg_lock:
+                            self._inline_image_loading.discard(k)
+
+            threading.Thread(target=_worker, daemon=True).start()
 
     # ── Data Loaders ─────────────────────────────────────────────
 
@@ -828,8 +913,10 @@ class SBApp:
         self.post_scroll = 0
         self.post_tab_floor_idx = -1
         self._push_view("post")
+        self._prefetch_post_inline_images(detail)
         fl_hint = f" · 定位 #{reply_no}" if reply_no else ""
-        self.set_status(f"#{detail.topic_id} · {detail.layout} · 回复 {detail.reply_count}{fl_hint}", "info")
+        img_hint = f" · {len(detail.images)} 图" if detail.images else ""
+        self.set_status(f"#{detail.topic_id} · {detail.layout} · 回复 {detail.reply_count}{img_hint}{fl_hint}", "info")
 
     def open_floor_box(self, floor_no: int) -> None:
         if not self.current_topic:
@@ -1110,33 +1197,83 @@ class SBApp:
         if arg.lower() in SUPPORTED_PROTOCOLS:
             self.cfg.image_protocol = arg.lower()
             save_config(self.cfg)
+            self._clear_graphics_next_frame = True
             self.set_status(f"图片协议已切换为: {self.cfg.image_protocol}", "ok")
+            if self.current_topic:
+                self._prefetch_post_inline_images(self.current_topic)
+            if self.view == "image_viewer":
+                self._load_viewer_image_async()
             return
         if not self.current_topic or not self.current_topic.images:
             self.set_status("当前帖子没有可预览的正文图片。", "warn")
             return
         idx = int(arg) if arg.isdigit() else 1
-        img = next((im for im in self.current_topic.images if im.index == idx), self.current_topic.images[0])
-        proto = detect_image_protocol(self.cfg.effective_image_protocol())
-        if proto == "none":
-            self.set_status(f"当前终端未检测到 Kitty/iTerm2/Sixel 协议，图片链接: {img.url}", "warn")
+        pos = 0
+        for i, im in enumerate(self.current_topic.images):
+            if im.index == idx:
+                pos = i
+                break
+        self._viewer_images = list(self.current_topic.images)
+        self._viewer_idx = pos
+        self._viewer_encoded = None
+        self._viewer_error = ""
+        self._push_view("image_viewer")
+        self._load_viewer_image_async()
+
+    def _load_viewer_image_async(self) -> None:
+        if not self._viewer_images or not (0 <= self._viewer_idx < len(self._viewer_images)):
             return
-        try:
-            fetched = fetch_image(img.url, config=self.cfg)
-            encoded = encode_image_for_protocol(fetched, protocol=proto)
-            self._leave_raw_mode()
-            sys.stdout.write("\x1b[2J\x1b[H")
-            sys.stdout.write(f"图片 [{img.index}] {img.label()} ({protocol_display_name(proto)}, {fetched.fmt})\n")
-            sys.stdout.write(f"{img.url}\n\n")
-            sys.stdout.write(encoded + "\n\n按任意键返回...")
-            sys.stdout.flush()
-            self._read_single_keypress_blocking()
-            if proto == "kitty":
-                clear_kitty_images()
-        except ImageRenderError as exc:
-            self.set_status(f"图片预览失败: {exc}", "err")
-        finally:
-            self._enter_raw_mode()
+        img = self._viewer_images[self._viewer_idx]
+        proto = self._effective_image_protocol()
+        if proto == "none":
+            self._viewer_encoded = None
+            self._viewer_loading = False
+            self._viewer_error = (
+                "当前终端未检测到原生图片协议（Kitty / iTerm2 / Sixel），已回退链接模式。"
+                "如终端支持，可输入 `/image kitty`、`/image iterm2` 或 `/image sixel` 手动启用。"
+            )
+            self.set_status(f"图片 #{img.index} 回退链接模式（{img.url}）", "warn")
+            return
+        cols, rows = shutil.get_terminal_size((100, 30))
+        max_cols = max(24, cols - 6)
+        max_rows = max(6, rows - 10)
+        self._viewer_encoded = None
+        self._viewer_error = ""
+        self._viewer_loading = True
+        self._clear_graphics_next_frame = True
+        target_idx = self._viewer_idx
+        self.set_status(f"正在加载图片 [{img.index}/{len(self._viewer_images)}] {img.label()} ({protocol_display_name(proto)})...", "info")
+
+        def _worker() -> None:
+            try:
+                fetched = fetch_image(img.url, config=self.cfg, timeout=15)
+                enc = encode_image_with_metrics(
+                    fetched,
+                    proto,
+                    max_cols=max_cols,
+                    max_rows=max_rows,
+                    filename=img.label(),
+                )
+                with self._bg_lock:
+                    if self._viewer_idx == target_idx and self.view == "image_viewer":
+                        self._viewer_encoded = enc
+                        self._viewer_error = ""
+                        self._viewer_loading = False
+                        self._clear_graphics_next_frame = True
+                        self.set_status(
+                            f"图片 [{img.index}/{len(self._viewer_images)}] {img.label()} · {fetched.fmt.upper()} · {protocol_display_name(proto)}",
+                            "ok",
+                        )
+            except ImageRenderError as exc:
+                with self._bg_lock:
+                    if self._viewer_idx == target_idx:
+                        self._viewer_encoded = None
+                        self._viewer_error = str(exc)
+                        self._viewer_loading = False
+                        self.set_status(f"图片加载失败: {exc}", "err")
+            self._needs_redraw.set()
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _read_single_keypress_blocking(self) -> None:
         fd = sys.stdin.fileno()
@@ -1537,7 +1674,7 @@ class SBApp:
             except SBError as exc:
                 self.set_status(f"签到失败: {exc}", "err")
             return
-        if cmd == "/image":
+        if cmd in ("/image", "/img"):
             self._preview_image(arg)
             return
         if cmd == "/next":
@@ -1632,10 +1769,34 @@ class SBApp:
         pal = self._md_palette()
         out: list[RenderedLine] = []
         actions: list[tuple[str, Any] | None] = []
+        inline_slots: list[tuple[int, int, EncodedImage]] = []
+        proto = self._effective_image_protocol()
+        img_max_cols, img_max_rows = self._inline_image_box(cols=width)
 
         def _add(rl: RenderedLine, act: tuple[str, Any] | None = None) -> None:
             out.append(rl)
             actions.append(act)
+
+        def _add_md_lines(md_lines: list[RenderedLine], indent_cols: int) -> None:
+            for rl in md_lines:
+                im = rl.image
+                _add(rl, ("preview_image", im.index) if im else None)
+                if im and proto != "none":
+                    k = (im.url, proto, img_max_cols, img_max_rows)
+                    ek = (im.url, proto)
+                    with self._bg_lock:
+                        enc = self._inline_images.get(k)
+                        loading = k in self._inline_image_loading
+                        err = self._inline_image_errors.get(ek, "")
+                    if enc is not None:
+                        start_idx = len(out)
+                        inline_slots.append((start_idx, indent_cols + 1, enc))
+                        for _ in range(max(1, enc.rows)):
+                            _add(RenderedLine(""), ("preview_image", im.index))
+                    elif loading:
+                        _add(RenderedLine(f"{' ' * indent_cols}{t.muted}⏳ 正在加载图片 #{im.index}...{RESET}"), ("preview_image", im.index))
+                    elif err:
+                        _add(RenderedLine(f"{' ' * indent_cols}{t.muted}⚠ 图片 #{im.index} 内联失败: {truncate_display(err, max(20, width - indent_cols - 20))}{RESET}"), ("preview_image", im.index))
 
         f_lbl = forum_short(d.forum_slug, d.forum_name)
         badges: list[str] = []
@@ -1670,8 +1831,7 @@ class SBApp:
                 _add(RenderedLine(f"{t.yellow}{BOLD}[集市信息卡] {l_txt}{RESET}"))
 
         _add(RenderedLine(f"{t.divider}{'═' * max(20, width - 2)}{RESET}"))
-        for rl in render_markdown_lines(d.body_md or "（无正文）", max(30, width - 2), palette=pal, indent="  ", images=d.images):
-            _add(rl, ("preview_image", rl.image.index) if rl.image else None)
+        _add_md_lines(render_markdown_lines(d.body_md or "（无正文）", max(30, width - 2), palette=pal, indent="  ", images=d.images), 2)
 
         def _append_reply(r: ReplyItem, badge: str = "") -> None:
             _add(RenderedLine(f"{t.divider}  {'─' * max(16, width - 4)}{RESET}"))
@@ -1687,8 +1847,7 @@ class SBApp:
                 ),
                 ("select_floor", (r.no, r.author.username)),
             )
-            for rl in render_markdown_lines(r.body_md or "", max(30, width - 2), palette=pal, indent="    ", images=r.images):
-                _add(rl, ("preview_image", rl.image.index) if rl.image else None)
+            _add_md_lines(render_markdown_lines(r.body_md or "", max(30, width - 2), palette=pal, indent="    ", images=r.images), 4)
             if r.box and r.box.replies:
                 for sr in r.box.replies:
                     to_s = f" → {t.accent}{sr.to_user.username}{RESET}" if sr.to_user else ""
@@ -1727,8 +1886,9 @@ class SBApp:
                 _append_reply(r)
         if d.images:
             _add(RenderedLine(""))
-            _add(RenderedLine(f"{t.muted}含 {len(d.images)} 张图片（点击此处或输入 /image 1 原生高清预览）{RESET}"), ("preview_image", 1))
+            _add(RenderedLine(f"{t.muted}含 {len(d.images)} 张图片（点击图片或输入 /image 1 大图预览）{RESET}"), ("preview_image", 1))
         self._post_line_actions = actions
+        self._post_inline_slots = inline_slots
         return out
 
     def render(self) -> None:
@@ -1737,6 +1897,7 @@ class SBApp:
         rows = max(16, rows)
         t = self.theme
         self._click_regions.clear()
+        self._frame_graphics.clear()
 
         # Use explicit 1-based cursor positioning per row + disable autowrap during frame draw
         frame: list[str] = []
@@ -1839,6 +2000,24 @@ class SBApp:
                 c_pos += w_it + 1
             bar += f"{t.muted}· 滚轮滚动 · 点楼层回复 · 右键返回{RESET}"
             frame.append(bar)
+        elif self.view == "image_viewer":
+            img = self._viewer_images[self._viewer_idx] if (0 <= self._viewer_idx < len(self._viewer_images)) else None
+            btns = [(f"{t.yellow}[←返回]{RESET}", "header_back", None)]
+            if self._viewer_idx > 0:
+                btns.append((f"{t.blue}[‹上一张]{RESET}", "img_prev", None))
+            if self._viewer_idx + 1 < len(self._viewer_images):
+                btns.append((f"{t.blue}[下一张›]{RESET}", "img_next", None))
+            bar = " "
+            c_pos = 2
+            for styled_txt, act, pld in btns:
+                w_it = visible_width(styled_txt)
+                bar += styled_txt + " "
+                self._click_regions.append(_ClickRegion(2, c_pos, c_pos + max(1, w_it) - 1, act, pld))
+                c_pos += w_it + 1
+            if img:
+                lbl_s = f"图片 {self._viewer_idx + 1}/{len(self._viewer_images)} · {img.label()} · ←/→ 切换 · Esc/右键 返回"
+                bar += f"{t.muted}{truncate_display(lbl_s, max(10, cols - c_pos - 2))}{RESET}"
+            frame.append(bar)
         elif self.view == "notify":
             btns = [
                 (f"{t.yellow}[←返回]{RESET}", "header_back", None),
@@ -1936,6 +2115,12 @@ class SBApp:
 
         # Assemble screen with absolute row addressing so raw-mode tty never staircases
         buf: list[str] = ["\x1b[?2026h\x1b[?25l\x1b[?7l"]
+        if self._clear_graphics_next_frame or self._had_graphics_last_frame:
+            if self._effective_image_protocol() == "kitty":
+                buf.append(clear_kitty_images())
+            if self._clear_graphics_next_frame:
+                buf.append("\x1b[2J")
+            self._clear_graphics_next_frame = False
         for row_idx in range(1, rows + 1):
             line_txt = frame[row_idx - 1] if row_idx - 1 < len(frame) else ""
             if "\n" in line_txt or "\r" in line_txt:
@@ -1944,10 +2129,15 @@ class SBApp:
 
         cursor_col = display_width(prompt_lbl) + display_width(self.input_buf[: self.input_cursor]) + 1
         cursor_col = min(cols, max(1, cursor_col))
-        buf.append(f"\x1b[?7h\x1b[{rows};{cursor_col}H\x1b[?25h\x1b[?2026l")
+        # End DECSET 2026 BEFORE emitting native terminal graphics (required by iTerm2/Kitty/Sixel!)
+        buf.append("\x1b[?7h\x1b[?2026l")
+        for g_row, g_col, g_payload in self._frame_graphics:
+            buf.append(f"\x1b[{g_row};{g_col}H{g_payload}")
+        buf.append(f"\x1b[{rows};{cursor_col}H\x1b[?25h")
 
         sys.stdout.write("".join(buf))
         sys.stdout.flush()
+        self._had_graphics_last_frame = bool(self._frame_graphics)
 
     def _render_body_lines(self, cols: int, height: int) -> list[str]:
         t = self.theme
@@ -1965,7 +2155,15 @@ class SBApp:
                     act_entry = self._post_line_actions[line_idx]
                     if act_entry is not None:
                         self._click_regions.append(_ClickRegion(4 + offset, 1, cols, act_entry[0], act_entry[1]))
+            # Schedule inline graphics for any image whose canvas fits inside the visible viewport
+            view_end = self.post_scroll + height
+            for start_idx, col_pos, enc in self._post_inline_slots:
+                if start_idx >= self.post_scroll and (start_idx + enc.rows) <= view_end:
+                    screen_row = 4 + (start_idx - self.post_scroll)
+                    self._frame_graphics.append((screen_row, col_pos, enc.payload))
             return [rl.text for rl in visible]
+        if self.view == "image_viewer":
+            return self._render_image_viewer_body(cols, height)
         if self.view == "floor":
             return self._render_floor_body(cols, height)
         if self.view == "user":
@@ -2049,6 +2247,30 @@ class SBApp:
                 )
                 out.append(row)
         return out
+
+    def _render_image_viewer_body(self, cols: int, height: int) -> list[str]:
+        t = self.theme
+        if not self._viewer_images or not (0 <= self._viewer_idx < len(self._viewer_images)):
+            return [f" {t.muted}（无图片）{RESET}"]
+        img = self._viewer_images[self._viewer_idx]
+        lines = [
+            f" {t.accent}{BOLD}图片 [{img.index}] {img.label()}{RESET}  {t.muted}{img.floor}{RESET}",
+            f" {t.blue}{truncate_display(img.url, cols - 4)}{RESET}",
+        ]
+        with self._bg_lock:
+            enc = self._viewer_encoded
+            err = self._viewer_error
+            loading = self._viewer_loading
+        if loading:
+            lines.append("")
+            lines.append(f"   {t.muted}⏳ 正在下载并解码图片...{RESET}")
+        elif err:
+            lines.append("")
+            lines.append(f"   {t.yellow}{truncate_display(err, cols - 6)}{RESET}")
+        elif enc is not None:
+            # Place image starting at row 7 (body row 4 + 2 header lines + 1 spacer)
+            self._frame_graphics.append((7, 3, enc.payload))
+        return lines
 
     def _render_floor_body(self, cols: int, height: int) -> list[str]:
         t = self.theme
@@ -2259,11 +2481,28 @@ class SBApp:
 
     def _handle_event(self, kind: str, payload: Any) -> None:
         if kind == "osc":
+            text_p = str(payload)
             if self.cfg.effective_theme() == "auto":
-                bg = parse_osc11_theme(str(payload))
+                bg = parse_osc11_theme(text_p)
                 if bg and bg != self._detected_bg:
                     self._detected_bg = bg
                     self._apply_theme("auto")
+            probed = parse_image_probe_reply(text_p)
+            if probed and probed != self._probed_image_protocol:
+                self._probed_image_protocol = probed
+                if self.view == "post" and self.current_topic:
+                    self._prefetch_post_inline_images(self.current_topic)
+                elif self.view == "image_viewer":
+                    self._load_viewer_image_async()
+            return
+        if kind == "da1":
+            probed = parse_image_probe_reply(str(payload))
+            if probed and self._probed_image_protocol is None:
+                self._probed_image_protocol = probed
+                if self.view == "post" and self.current_topic:
+                    self._prefetch_post_inline_images(self.current_topic)
+                elif self.view == "image_viewer":
+                    self._load_viewer_image_async()
             return
         if kind == "mouse_click":
             col, row = payload
@@ -2427,6 +2666,10 @@ class SBApp:
                 self._select_tab(self.tab_idx - 1)
             elif self.view == "post":
                 self._page_prev()
+            elif self.view == "image_viewer":
+                if self._viewer_idx > 0:
+                    self._viewer_idx -= 1
+                    self._load_viewer_image_async()
             elif self.view == "user":
                 self.user_tab = "topics" if self.user_tab == "replies" else "replies"
                 self.user_scroll = 0
@@ -2442,6 +2685,10 @@ class SBApp:
                 self._select_tab(self.tab_idx + 1)
             elif self.view == "post":
                 self._page_next()
+            elif self.view == "image_viewer":
+                if self._viewer_idx + 1 < len(self._viewer_images):
+                    self._viewer_idx += 1
+                    self._load_viewer_image_async()
             elif self.view == "user":
                 self.user_tab = "replies" if self.user_tab == "topics" else "topics"
                 self.user_scroll = 0
@@ -2515,6 +2762,14 @@ class SBApp:
                     self.set_status(f"已选中 #{fl_no} ({uname})，直接输入回复内容按 Enter 发送", "info")
                 elif act == "preview_image":
                     self._preview_image(str(pld))
+                elif act == "img_prev":
+                    if self._viewer_idx > 0:
+                        self._viewer_idx -= 1
+                        self._load_viewer_image_async()
+                elif act == "img_next":
+                    if self._viewer_idx + 1 < len(self._viewer_images):
+                        self._viewer_idx += 1
+                        self._load_viewer_image_async()
                 elif act == "user_tab":
                     self.user_tab = str(pld)
                     self.user_scroll = 0
@@ -2559,17 +2814,24 @@ class SBApp:
                 pass
 
     def _probe_osc11(self, term_in: _TerminalInput) -> None:
-        if self.cfg.effective_theme() != "auto" or self._detected_bg is not None:
+        probes: list[str] = []
+        if self.cfg.effective_theme() == "auto" and self._detected_bg is None:
+            probes.append("\x1b]11;?\x07")
+        if self.cfg.effective_image_protocol() == "auto":
+            probes.append(terminal_probe_sequences())
+        if not probes:
             return
         try:
-            sys.stdout.write("\x1b]11;?\x07")
+            sys.stdout.write("".join(probes))
             sys.stdout.flush()
-            for kind, payload in term_in.read_events(timeout=0.12):
-                if kind == "osc":
-                    bg = parse_osc11_theme(str(payload))
-                    if bg:
-                        self._detected_bg = bg
-                        self._apply_theme("auto")
+            deadline = time.monotonic() + 0.16
+            while time.monotonic() < deadline:
+                evts = term_in.read_events(timeout=0.04)
+                if not evts:
+                    break
+                for kind, payload in evts:
+                    if kind in ("osc", "da1"):
+                        self._handle_event(kind, payload)
         except OSError:
             pass
 

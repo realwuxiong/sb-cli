@@ -379,6 +379,41 @@ class TestTUIAndCLIHelpers(unittest.TestCase):
         app._handle_event("mouse_right_click", (10, 10))
         self.assertEqual(app.view, "list")
 
+    def test_tui_inline_image_probe_and_rendering(self) -> None:
+        from sb_cli.images import EncodedImage
+        from sb_cli.parsers import PostImage, TopicDetail
+
+        ti = _TerminalInput(-1)
+        # Kitty APC reply + Sixel DA1 reply
+        ev_k = ti.feed_bytes(b"\x1b_Gi=31337;OK\x1b\\")
+        ev_s = ti.feed_bytes(b"\x1b[?62;4;22c")
+        self.assertEqual(ev_k[0][0], "osc")
+        self.assertEqual(ev_s[0][0], "da1")
+
+        app = SBApp(cfg=Config(image_protocol="kitty"))
+        img = PostImage(index=1, url="https://imgcache.net/demo.webp", alt="demo", floor="#0 楼主")
+        app.current_topic = TopicDetail(
+            topic_id=123,
+            title="带图测试帖",
+            body_md="正文\n\n![demo](https://imgcache.net/demo.webp)",
+            images=[img],
+        )
+        app.view = "post"
+        mc, mr = app._inline_image_box(cols=100, rows=30)
+        app._inline_images[(img.url, "kitty", mc, mr)] = EncodedImage(
+            payload="\x1b_Gf=100;DEMO\x1b\\", cols=20, rows=4, protocol="kitty", fmt="webp", size_bytes=128
+        )
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf), mock.patch(
+            "shutil.get_terminal_size", return_value=os.terminal_size((100, 30))
+        ), mock.patch("sys.stdout.isatty", return_value=True):
+            app.render()
+        out = buf.getvalue()
+        # Native graphics must be emitted AFTER ending DECSET 2026
+        self.assertIn("\x1b[?2026l", out)
+        self.assertIn("\x1b_Gf=100;DEMO\x1b\\", out)
+        self.assertGreater(out.index("\x1b_Gf=100;DEMO\x1b\\"), out.index("\x1b[?2026l"))
+
     def test_updater_version_helpers(self) -> None:
         self.assertEqual(extract_version_from_init('__version__ = "0.2.3"'), "0.2.3")
         self.assertTrue(is_newer_version("0.2.0", "0.1.9"))
