@@ -303,6 +303,241 @@ def filter_slash_commands(prefix: str) -> list[SlashCommand]:
     return exact + starts + contains
 
 
+class _TerminalInput:
+    """Buffered raw-mode terminal input parser (UTF-8, CSI/SS3, SGR mouse, OSC, bracketed paste)."""
+
+    def __init__(self, fd: int) -> None:
+        self.fd = fd
+        self._buf = bytearray()
+        self._in_paste = False
+        self._paste_buf: list[str] = []
+        self._in_osc = False
+        self._osc_buf = bytearray()
+        self._osc_started_at = 0.0
+
+    def feed_bytes(self, data: bytes) -> list[tuple[str, Any]]:
+        if data:
+            self._buf.extend(data)
+        return self._drain()
+
+    def read_events(self, timeout: float = 0.1) -> list[tuple[str, Any]]:
+        ready, _, _ = select.select([self.fd], [], [], timeout)
+        if ready:
+            try:
+                chunk = os.read(self.fd, 4096)
+                if chunk:
+                    self._buf.extend(chunk)
+            except OSError:
+                pass
+        return self._drain()
+
+    def _drain(self) -> list[tuple[str, Any]]:
+        events: list[tuple[str, Any]] = []
+        while self._buf:
+            if self._in_osc:
+                term_idx = -1
+                term_len = 0
+                for i in range(len(self._buf)):
+                    if self._buf[i] == 0x07:
+                        term_idx = i
+                        term_len = 1
+                        break
+                    if self._buf[i] == 0x1B and i + 1 < len(self._buf) and self._buf[i + 1] == ord("\\"):
+                        term_idx = i
+                        term_len = 2
+                        break
+                if term_idx != -1:
+                    self._osc_buf.extend(self._buf[:term_idx])
+                    del self._buf[: term_idx + term_len]
+                    body = self._osc_buf.decode("ascii", errors="ignore")
+                    self._osc_buf.clear()
+                    self._in_osc = False
+                    events.append(("osc", body))
+                    continue
+                if self._buf.endswith(b"\x1b"):
+                    if len(self._buf) > 1:
+                        self._osc_buf.extend(self._buf[:-1])
+                        del self._buf[:-1]
+                else:
+                    self._osc_buf.extend(self._buf)
+                    self._buf.clear()
+                if len(self._osc_buf) > 512 or (time.monotonic() - self._osc_started_at) > 1.0:
+                    self._osc_buf.clear()
+                    self._in_osc = False
+                break
+
+            if self._in_paste:
+                end_idx = self._buf.find(b"\x1b[201~")
+                if end_idx != -1:
+                    data = bytes(self._buf[:end_idx])
+                    del self._buf[: end_idx + 6]
+                    self._paste_buf.append(data.decode("utf-8", errors="replace"))
+                    pasted = "".join(self._paste_buf)
+                    self._paste_buf.clear()
+                    self._in_paste = False
+                    events.append(("paste", pasted))
+                    continue
+                if len(self._buf) > 6:
+                    data = bytes(self._buf[:-6])
+                    del self._buf[:-6]
+                    self._paste_buf.append(data.decode("utf-8", errors="replace"))
+                break
+
+            b0 = self._buf[0]
+            if b0 == 0x1B:
+                if len(self._buf) == 1:
+                    if self.fd >= 0:
+                        r, _, _ = select.select([self.fd], [], [], 0.02)
+                        if r:
+                            try:
+                                more = os.read(self.fd, 4096)
+                                if more:
+                                    self._buf.extend(more)
+                                    continue
+                            except OSError:
+                                pass
+                    del self._buf[0]
+                    events.append(("key", "ESC"))
+                    continue
+
+                if self._buf.startswith(b"\x1b[200~"):
+                    del self._buf[:6]
+                    self._in_paste = True
+                    self._paste_buf.clear()
+                    continue
+
+                if len(self._buf) >= 2 and self._buf[1] in (ord("]"), ord("P"), ord("_"), ord("^"), ord("X")):
+                    del self._buf[:2]
+                    self._in_osc = True
+                    self._osc_buf.clear()
+                    self._osc_started_at = time.monotonic()
+                    continue
+
+                if len(self._buf) >= 2 and self._buf[1] in (ord("["), ord("O")):
+                    seq = self._consume_escape_seq()
+                    if seq is None:
+                        break
+                    evt = self._map_escape_seq(seq)
+                    if evt is not None:
+                        events.append(evt)
+                    continue
+
+                del self._buf[:2]
+                continue
+
+            if b0 == 0x03:
+                del self._buf[0]
+                events.append(("key", "CTRL_C"))
+            elif b0 == 0x04:
+                del self._buf[0]
+                events.append(("key", "CTRL_D"))
+            elif b0 == 0x15:
+                del self._buf[0]
+                events.append(("key", "CTRL_U"))
+            elif b0 == 0x12:
+                del self._buf[0]
+                events.append(("key", "CTRL_R"))
+            elif b0 == 0x01:
+                del self._buf[0]
+                events.append(("key", "HOME"))
+            elif b0 == 0x05:
+                del self._buf[0]
+                events.append(("key", "END"))
+            elif b0 in (0x0D, 0x0A):
+                del self._buf[0]
+                events.append(("key", "ENTER"))
+            elif b0 == 0x09:
+                del self._buf[0]
+                events.append(("key", "TAB"))
+            elif b0 in (0x7F, 0x08):
+                del self._buf[0]
+                events.append(("key", "BACKSPACE"))
+            elif b0 < 0x20:
+                del self._buf[0]
+            else:
+                char_len = self._utf8_len(b0)
+                if len(self._buf) < char_len:
+                    break
+                raw = bytes(self._buf[:char_len])
+                del self._buf[:char_len]
+                ch = raw.decode("utf-8", errors="replace")
+                if ch:
+                    events.append(("char", ch))
+        return events
+
+    @staticmethod
+    def _utf8_len(first_byte: int) -> int:
+        if first_byte < 0x80:
+            return 1
+        if (first_byte & 0xE0) == 0xC0:
+            return 2
+        if (first_byte & 0xF0) == 0xE0:
+            return 3
+        if (first_byte & 0xF8) == 0xF0:
+            return 4
+        return 1
+
+    def _consume_escape_seq(self) -> bytes | None:
+        if len(self._buf) < 3:
+            return None
+        if self._buf[1] == ord("O"):
+            seq = bytes(self._buf[:3])
+            del self._buf[:3]
+            return seq
+        for i in range(2, min(len(self._buf), 48)):
+            if 0x40 <= self._buf[i] <= 0x7E:
+                seq = bytes(self._buf[: i + 1])
+                del self._buf[: i + 1]
+                return seq
+        if len(self._buf) >= 48:
+            seq = bytes(self._buf[:48])
+            del self._buf[:48]
+            return seq
+        return None
+
+    @staticmethod
+    def _map_escape_seq(seq: bytes) -> tuple[str, Any] | None:
+        if seq.startswith(b"\x1b[<"):
+            try:
+                is_press = seq.endswith(b"M")
+                inner = seq[3:-1].decode("ascii")
+                parts = inner.split(";")
+                btn = int(parts[0])
+                col = int(parts[1]) if len(parts) > 1 else 1
+                row = int(parts[2]) if len(parts) > 2 else 1
+                if btn == 64:
+                    return ("key", "WHEEL_UP")
+                if btn == 65:
+                    return ("key", "WHEEL_DOWN")
+                if is_press and (btn & 0x63) == 0:
+                    return ("mouse_click", (col, row))
+            except Exception:
+                return None
+            return None
+
+        mapping = {
+            b"\x1b[A": "UP",
+            b"\x1bOA": "UP",
+            b"\x1b[B": "DOWN",
+            b"\x1bOB": "DOWN",
+            b"\x1b[C": "RIGHT",
+            b"\x1bOC": "RIGHT",
+            b"\x1b[D": "LEFT",
+            b"\x1bOD": "LEFT",
+            b"\x1b[H": "HOME",
+            b"\x1bOH": "HOME",
+            b"\x1b[1~": "HOME",
+            b"\x1b[F": "END",
+            b"\x1bOF": "END",
+            b"\x1b[4~": "END",
+            b"\x1b[3~": "DELETE",
+            b"\x1b[5~": "PGUP",
+            b"\x1b[6~": "PGDN",
+        }
+        name = mapping.get(seq)
+        return ("key", name) if name else None
+
+
 @dataclass
 class _ClickRegion:
     row: int
@@ -1449,7 +1684,8 @@ class SBApp:
         t = self.theme
         self._click_regions.clear()
 
-        buf: list[str] = ["\x1b[?25l\x1b[H"]
+        # Use explicit 1-based cursor positioning per row + disable autowrap during frame draw
+        frame: list[str] = []
 
         # Row 1: Top bar
         brand = f"{t.accent}{BOLD} 🫓 烧饼论坛 sb.sb {RESET}{t.muted}v{__version__}{RESET}"
@@ -1476,7 +1712,7 @@ class SBApp:
 
         right_str = "  ".join(p for p in right_parts if p) + " "
         gap = max(1, cols - visible_width(brand) - visible_width(right_str))
-        buf.append(f"{brand}{' ' * gap}{right_str}\x1b[K\n")
+        frame.append(f"{brand}{' ' * gap}{right_str}")
         if st.logged_in:
             r_vis = visible_width(right_str)
             self._click_regions.append(_ClickRegion(1, max(1, cols - r_vis), cols, "notify"))
@@ -1496,22 +1732,22 @@ class SBApp:
                     tab_line += f"{t.muted}{lbl}{RESET}"
                 self._click_regions.append(_ClickRegion(2, cur_col, cur_col + lw - 1, "tab", idx))
                 cur_col += lw
-            buf.append(f"{tab_line}\x1b[K\n")
+            frame.append(tab_line)
         else:
             ctx_map = {
-                "post": f" 帖子详情 · ←/→ 翻页 · Tab 选楼层回复 · /op 只看楼主 · /layout 切布局 · Esc 返回",
-                "floor": f" 楼中楼展开 · ↑/↓ 滚动 · Esc 返回帖子",
-                "user": f" 用户主页 · ←/→ 切换主题/回帖 · Esc 返回",
-                "notify": f" 通知中心 · ←/→ 切换分类/私信 · Enter 打开 · /notify read 全部已读 · Esc 返回",
-                "dm": f" 私信对话 · 直接输入回车发送 · Esc 返回",
-                "points": f" 烧饼明细 · ↑/↓ 滚动 · Esc 返回",
-                "help": f" 帮助与快捷键 · ↑/↓ 滚动 · Esc 返回",
+                "post": " 帖子详情 · ←/→ 翻页 · Tab 选楼层回复 · /op 只看楼主 · /layout 切布局 · Esc 返回",
+                "floor": " 楼中楼展开 · ↑/↓ 滚动 · Esc 返回帖子",
+                "user": " 用户主页 · ←/→ 切换主题/回帖 · Esc 返回",
+                "notify": " 通知中心 · ←/→ 切换分类/私信 · Enter 打开 · /notify read 全部已读 · Esc 返回",
+                "dm": " 私信对话 · 直接输入回车发送 · Esc 返回",
+                "points": " 烧饼明细 · ↑/↓ 滚动 · Esc 返回",
+                "help": " 帮助与快捷键 · ↑/↓ 滚动 · Esc 返回",
             }
             ctx = truncate_display(ctx_map.get(self.view, ""), cols - 2)
-            buf.append(f"{t.muted}{ctx}{RESET}\x1b[K\n")
+            frame.append(f"{t.muted}{ctx}{RESET}")
 
         # Row 3: Top divider
-        buf.append(f"{t.divider}{'─' * cols}{RESET}\x1b[K\n")
+        frame.append(f"{t.divider}{'─' * cols}{RESET}")
 
         # Slash popup sizing
         popup_cmds = filter_slash_commands(self.input_buf) if self.input_buf.startswith("/") else []
@@ -1525,8 +1761,7 @@ class SBApp:
 
         body_lines = self._render_body_lines(cols, body_height)
         for i in range(body_height):
-            ln = body_lines[i] if i < len(body_lines) else ""
-            buf.append(f"{ln}\x1b[K\n")
+            frame.append(body_lines[i] if i < len(body_lines) else "")
 
         # Optional slash command popup menu
         if popup_rows > 0:
@@ -1539,19 +1774,20 @@ class SBApp:
                 usage_s = pad_display(sc.usage, min(32, max(18, cols // 3)))
                 desc_s = truncate_display(sc.desc, max(12, cols - display_width(usage_s) - 6))
                 if real_idx == self.popup_sel:
-                    line = f"{t.popup_sel} ▸ {usage_s}  {desc_s}{' ' * max(0, cols - display_width(usage_s) - display_width(desc_s) - 5)}{RESET}"
+                    pad_tail = " " * max(0, cols - display_width(usage_s) - display_width(desc_s) - 5)
+                    line = f"{t.popup_sel} ▸ {usage_s}  {desc_s}{pad_tail}{RESET}"
                 else:
                     line = f"{t.popup_bg}   {t.yellow}{usage_s}{RESET}{t.popup_bg}  {t.muted}{desc_s}{RESET}"
-                buf.append(f"{line}\x1b[K\n")
+                frame.append(line)
                 self._click_regions.append(_ClickRegion(row_num, 1, cols, "popup", sc.cmd))
 
         # Footer divider
-        buf.append(f"{t.divider}{'─' * cols}{RESET}\x1b[K\n")
+        frame.append(f"{t.divider}{'─' * cols}{RESET}")
 
         # Status bar
         lvl_col = {"ok": t.green, "warn": t.yellow, "err": t.red}.get(self.status_level, t.muted)
         st_txt = truncate_display(self.status_msg, cols - 2)
-        buf.append(f" {lvl_col}{st_txt}{RESET}\x1b[K\n")
+        frame.append(f" {lvl_col}{st_txt}{RESET}")
 
         # Input prompt row
         if self.view == "post" and self.current_topic:
@@ -1565,17 +1801,25 @@ class SBApp:
         placeholder = ""
         if not self.input_buf:
             if self.view == "post":
-                placeholder = f"{t.muted}输入回复回车发送，按 Tab 选楼层，或输入 / 命令...{RESET}"
+                ph_raw = "输入回复回车发送，按 Tab 选楼层，或输入 / 命令..."
             elif self.view == "dm":
-                placeholder = f"{t.muted}输入私信内容回车发送，或 Esc 返回...{RESET}"
+                ph_raw = "输入私信内容回车发送，或 Esc 返回..."
             else:
-                placeholder = f"{t.muted}Enter 打开选中帖 · 输入关键词搜索 · 输入 / 弹出命令菜单{RESET}"
-        buf.append(f"{t.accent}{BOLD}{prompt_lbl}{RESET}{shown_in}{placeholder}\x1b[K")
+                ph_raw = "Enter 打开选中帖 · 输入关键词搜索 · 输入 / 弹出命令菜单"
+            placeholder = f"{t.muted}{truncate_display(ph_raw, max_in_w)}{RESET}"
+        frame.append(f"{t.accent}{BOLD}{prompt_lbl}{RESET}{shown_in}{placeholder}")
 
-        # Position cursor at input
+        # Assemble screen with absolute row addressing so raw-mode tty never staircases
+        buf: list[str] = ["\x1b[?2026h\x1b[?25l\x1b[?7l"]
+        for row_idx in range(1, rows + 1):
+            line_txt = frame[row_idx - 1] if row_idx - 1 < len(frame) else ""
+            if "\n" in line_txt or "\r" in line_txt:
+                line_txt = line_txt.replace("\r", "").replace("\n", " ")
+            buf.append(f"\x1b[{row_idx};1H{line_txt}{RESET}\x1b[K")
+
         cursor_col = display_width(prompt_lbl) + display_width(self.input_buf[: self.input_cursor]) + 1
         cursor_col = min(cols, max(1, cursor_col))
-        buf.append(f"\x1b[{rows};{cursor_col}H\x1b[?25h")
+        buf.append(f"\x1b[?7h\x1b[{rows};{cursor_col}H\x1b[?25h\x1b[?2026l")
 
         sys.stdout.write("".join(buf))
         sys.stdout.flush()
@@ -1855,14 +2099,59 @@ class SBApp:
 
     # ── Input & Key Handling ─────────────────────────────────────
 
+    def _handle_event(self, kind: str, payload: Any) -> None:
+        if kind == "osc":
+            if self.cfg.effective_theme() == "auto":
+                bg = parse_osc11_theme(str(payload))
+                if bg and bg != self._detected_bg:
+                    self._detected_bg = bg
+                    self._apply_theme("auto")
+            return
+        if kind == "mouse_click":
+            col, row = payload
+            self._handle_mouse_click(int(col), int(row))
+            return
+        if kind == "paste":
+            text = str(payload).replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+            if text:
+                self.input_buf = self.input_buf[: self.input_cursor] + text + self.input_buf[self.input_cursor :]
+                self.input_cursor += len(text)
+                self.popup_sel = 0
+            return
+        if kind == "char":
+            ch = str(payload)
+            if ch and ord(ch[0]) >= 32:
+                self.input_buf = self.input_buf[: self.input_cursor] + ch + self.input_buf[self.input_cursor :]
+                self.input_cursor += len(ch)
+                self.popup_sel = 0
+            return
+        if kind == "key":
+            self._handle_key(str(payload))
+
     def _handle_key(self, key: str) -> None:
         popup_cmds = filter_slash_commands(self.input_buf) if self.input_buf.startswith("/") else []
 
-        if key in ("\x03", "\x04"):  # Ctrl+C / Ctrl+D
+        if key in ("CTRL_C", "CTRL_D"):
             self.running = False
             return
-        if key == "\x12":  # Ctrl+R
+        if key == "CTRL_R":
             self._execute_slash("/refresh")
+            return
+        if key == "CTRL_U":
+            self.input_buf = ""
+            self.input_cursor = 0
+            self.popup_sel = 0
+            return
+        if key == "HOME":
+            self.input_cursor = 0
+            return
+        if key == "END":
+            self.input_cursor = len(self.input_buf)
+            return
+        if key == "DELETE":
+            if self.input_cursor < len(self.input_buf):
+                self.input_buf = self.input_buf[: self.input_cursor] + self.input_buf[self.input_cursor + 1 :]
+                self.popup_sel = 0
             return
         if key == "ESC":
             if self.input_buf:
@@ -1872,7 +2161,7 @@ class SBApp:
             elif self.view != "list":
                 self._go_back()
             return
-        if key == "\t":
+        if key == "TAB":
             if popup_cmds:
                 chosen = popup_cmds[self.popup_sel % len(popup_cmds)].cmd
                 self.input_buf = chosen + " "
@@ -1887,7 +2176,7 @@ class SBApp:
                 self.input_cursor = len(self.input_buf)
                 self.set_status(f"已选中 #{fl.no} ({fl.author.username})，继续输入回复内容按 Enter 发送", "info")
             return
-        if key in ("\r", "\n"):
+        if key == "ENTER":
             if popup_cmds and self.input_buf.strip() == "/":
                 chosen = popup_cmds[self.popup_sel % len(popup_cmds)].cmd
                 self.input_buf = chosen + " "
@@ -1899,14 +2188,14 @@ class SBApp:
             self.popup_sel = 0
             self.execute_input(raw)
             return
-        if key in ("\x7f", "\x08"):  # Backspace
+        if key == "BACKSPACE":
             if self.input_cursor > 0:
                 self.input_buf = self.input_buf[: self.input_cursor - 1] + self.input_buf[self.input_cursor :]
                 self.input_cursor -= 1
                 self.popup_sel = 0
             return
-        if key == "UP":
-            if popup_cmds:
+        if key in ("UP", "WHEEL_UP"):
+            if popup_cmds and key == "UP":
                 self.popup_sel = (self.popup_sel - 1) % len(popup_cmds)
             elif self.view == "list":
                 self.list_sel = max(0, self.list_sel - 1)
@@ -1925,8 +2214,8 @@ class SBApp:
             elif self.view == "help":
                 self.help_scroll = max(0, self.help_scroll - 3)
             return
-        if key == "DOWN":
-            if popup_cmds:
+        if key in ("DOWN", "WHEEL_DOWN"):
+            if popup_cmds and key == "DOWN":
                 self.popup_sel = (self.popup_sel + 1) % len(popup_cmds)
             elif self.view == "list":
                 if self.topics:
@@ -1996,29 +2285,8 @@ class SBApp:
             elif self.view == "dm":
                 self.dm_scroll = max(0, self.dm_scroll - 15)
             return
-        if key.startswith("MOUSE:"):
-            self._handle_mouse(key)
-            return
 
-        # Printable character insertion
-        if len(key) >= 1 and ord(key[0]) >= 32:
-            self.input_buf = self.input_buf[: self.input_cursor] + key + self.input_buf[self.input_cursor :]
-            self.input_cursor += len(key)
-            self.popup_sel = 0
-
-    def _handle_mouse(self, token: str) -> None:
-        m = re.match(r"^MOUSE:(\d+):(\d+):(\d+):([Mm])$", token)
-        if not m:
-            return
-        btn, col, row, state = int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4)
-        if btn == 64:  # Wheel up
-            self._handle_key("UP")
-            return
-        if btn == 65:  # Wheel down
-            self._handle_key("DOWN")
-            return
-        if btn != 0 or state != "M":
-            return
+    def _handle_mouse_click(self, col: int, row: int) -> None:
         for reg in self._click_regions:
             if reg.row == row and reg.col_start <= col <= reg.col_end:
                 if reg.action == "tab":
@@ -2043,12 +2311,12 @@ class SBApp:
         fd = sys.stdin.fileno()
         self._orig_termios = termios.tcgetattr(fd)
         tty.setraw(fd)
-        # Alternate screen + SGR mouse tracking
-        sys.stdout.write("\x1b[?1049h\x1b[?1000h\x1b[?1006h")
+        # Alternate screen + bracketed paste + SGR mouse tracking + clear
+        sys.stdout.write("\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[2J\x1b[H")
         sys.stdout.flush()
 
     def _leave_raw_mode(self) -> None:
-        sys.stdout.write("\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l")
+        sys.stdout.write("\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?7h\x1b[?25h\x1b[?1049l")
         sys.stdout.flush()
         if self._orig_termios is not None:
             try:
@@ -2056,65 +2324,20 @@ class SBApp:
             except termios.error:
                 pass
 
-    def _probe_osc11(self) -> None:
+    def _probe_osc11(self, term_in: _TerminalInput) -> None:
         if self.cfg.effective_theme() != "auto" or self._detected_bg is not None:
             return
-        fd = sys.stdin.fileno()
         try:
             sys.stdout.write("\x1b]11;?\x07")
             sys.stdout.flush()
-            rlist, _, _ = select.select([fd], [], [], 0.12)
-            if rlist:
-                raw = os.read(fd, 128).decode("ascii", errors="ignore")
-                bg = parse_osc11_theme(raw)
-                if bg:
-                    self._detected_bg = bg
-                    self._apply_theme("auto")
+            for kind, payload in term_in.read_events(timeout=0.12):
+                if kind == "osc":
+                    bg = parse_osc11_theme(str(payload))
+                    if bg:
+                        self._detected_bg = bg
+                        self._apply_theme("auto")
         except OSError:
             pass
-
-    def _read_key(self, timeout: float = 0.25) -> str | None:
-        fd = sys.stdin.fileno()
-        rlist, _, _ = select.select([fd], [], [], timeout)
-        if not rlist:
-            return None
-        b = os.read(fd, 1)
-        if not b:
-            return None
-        if b == b"\x1b":
-            r2, _, _ = select.select([fd], [], [], 0.03)
-            if not r2:
-                return "ESC"
-            seq = os.read(fd, 32).decode("ascii", errors="ignore")
-            if seq.startswith("[<"):
-                m = re.match(r"^\[<(\d+);(\d+);(\d+)([Mm])", seq)
-                if m:
-                    return f"MOUSE:{m.group(1)}:{m.group(2)}:{m.group(3)}:{m.group(4)}"
-                return None
-            if seq == "[A":
-                return "UP"
-            if seq == "[B":
-                return "DOWN"
-            if seq == "[C":
-                return "RIGHT"
-            if seq == "[D":
-                return "LEFT"
-            if seq == "[5~":
-                return "PGUP"
-            if seq == "[6~":
-                return "PGDN"
-            return None
-
-        # Multi-byte UTF-8 decoding
-        decoder = codecs.getincrementaldecoder("utf-8")("replace")
-        ch = decoder.decode(b, final=False)
-        while not ch:
-            r3, _, _ = select.select([fd], [], [], 0.02)
-            if not r3:
-                ch = decoder.decode(b"", final=True)
-                break
-            ch = decoder.decode(os.read(fd, 1), final=False)
-        return ch
 
     def run(self) -> int:
         if not sys.stdin.isatty() or not sys.stdout.isatty():
@@ -2126,8 +2349,9 @@ class SBApp:
 
         old_winch = signal.signal(signal.SIGWINCH, _on_resize)
         self._enter_raw_mode()
+        term_in = _TerminalInput(sys.stdin.fileno())
         try:
-            self._probe_osc11()
+            self._probe_osc11(term_in)
             self._start_background_threads()
             if self._initial_topic:
                 self.open_topic(self._initial_topic)
@@ -2135,10 +2359,14 @@ class SBApp:
                 self.load_topic_list(reset_pages=True)
             self.render()
             while self.running:
-                key = self._read_key(timeout=0.25)
-                if key is not None:
-                    self._handle_key(key)
-                    self.render()
+                events = term_in.read_events(timeout=0.1)
+                if events:
+                    for kind, payload in events:
+                        self._handle_event(kind, payload)
+                        if not self.running:
+                            break
+                    if self.running:
+                        self.render()
                 elif self._needs_redraw.is_set():
                     self._needs_redraw.clear()
                     self.render()

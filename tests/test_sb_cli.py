@@ -50,7 +50,7 @@ from sb_cli.parsers import (
     parse_topic_detail,
     parse_topic_list,
 )
-from sb_cli.tui import SBApp, detect_env_theme, filter_slash_commands, parse_osc11_theme
+from sb_cli.tui import SBApp, _TerminalInput, detect_env_theme, filter_slash_commands, parse_osc11_theme
 from sb_cli.ui import (
     render_me_dashboard,
     render_notifications,
@@ -308,6 +308,37 @@ class TestTUIAndCLIHelpers(unittest.TestCase):
         self.assertTrue(app.post_only_op)
         app.execute_input("/exit")
         self.assertFalse(app.running)
+
+    def test_tui_render_uses_absolute_rows_no_raw_newlines(self) -> None:
+        app = SBApp(cfg=Config())
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf), mock.patch(
+            "shutil.get_terminal_size", return_value=os.terminal_size((100, 24))
+        ):
+            app.render()
+        out = buf.getvalue()
+        self.assertNotIn("\n", out)
+        self.assertIn("\x1b[1;1H", out)
+        self.assertIn("\x1b[24;1H", out)
+        self.assertIn("\x1b[?7l", out)
+        self.assertIn("\x1b[?7h", out)
+
+    def test_terminal_input_handles_split_and_concatenated_sgr_mouse(self) -> None:
+        ti = _TerminalInput(-1)
+        # Multiple SGR wheel events split mid-sequence (the exact bug that leaked '15M')
+        ev1 = ti.feed_bytes(b"\x1b[<65;80;15M\x1b[<65;80;")
+        ev2 = ti.feed_bytes(b"15M\x1b[<0;12;5M\x1b[<0;12;5m")
+        all_ev = ev1 + ev2
+        self.assertEqual(
+            all_ev,
+            [
+                ("key", "WHEEL_DOWN"),
+                ("key", "WHEEL_DOWN"),
+                ("mouse_click", (12, 5)),
+            ],
+        )
+        # Ensure zero leaked char events
+        self.assertFalse(any(k == "char" for k, _ in all_ev))
 
     def test_updater_version_helpers(self) -> None:
         self.assertEqual(extract_version_from_init('__version__ = "0.2.3"'), "0.2.3")

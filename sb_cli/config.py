@@ -14,7 +14,7 @@ DEFAULT_BASE_URL = "https://sb.sb"
 DEFAULT_RSS_URL = "https://sb.sb/rss.xml"
 DEFAULT_REDIRECT_PORT = 18423
 DEFAULT_SCOPES = "openid profile api:read api:write api:messages offline_access"
-DEFAULT_USER_AGENT = "sb-cli/0.1.0 (+https://github.com/realwuxiong/sb-cli)"
+DEFAULT_USER_AGENT = "sb-cli/0.1.1 (+https://github.com/realwuxiong/sb-cli)"
 MAX_TOTAL_LOG_BYTES = 20 * 1024 * 1024  # Hard cap (20 MiB) across all CLI logs
 
 
