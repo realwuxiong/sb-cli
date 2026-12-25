@@ -269,7 +269,7 @@ SLASH_COMMANDS: tuple[SlashCommand, ...] = (
     SlashCommand("/reply", "/reply [#楼层] <内容>", "发表回复（帖子页也可直接输入回车）"),
     SlashCommand("/edit", "/edit [#楼层]", "编辑自己的主题或指定楼层回复"),
     SlashCommand("/vote", "/vote [up|down]", "支持/反对当前主题"),
-    SlashCommand("/light", "/light <#楼层>", "点亮指定楼层回复"),
+    SlashCommand("/light", "/light <#楼层> [unlight]", "点亮或点灭指定楼层回复"),
     SlashCommand("/bookmark", "/bookmark [off]", "收藏/取消收藏当前主题"),
     SlashCommand("/floor", "/floor <#楼层>", "展开指定楼层的全部楼中楼"),
     SlashCommand("/layout", "/layout [tree|flat]", "切换楼中楼 / 简洁版布局"),
@@ -340,7 +340,7 @@ class _TerminalInput:
         self.fd = fd
         self._buf = bytearray()
         self._in_paste = False
-        self._paste_buf: list[str] = []
+        self._paste_buf = bytearray()
         self._in_osc = False
         self._osc_buf = bytearray()
         self._osc_started_at = 0.0
@@ -399,18 +399,17 @@ class _TerminalInput:
             if self._in_paste:
                 end_idx = self._buf.find(b"\x1b[201~")
                 if end_idx != -1:
-                    data = bytes(self._buf[:end_idx])
+                    self._paste_buf.extend(self._buf[:end_idx])
                     del self._buf[: end_idx + 6]
-                    self._paste_buf.append(data.decode("utf-8", errors="replace"))
-                    pasted = "".join(self._paste_buf)
+                    # UTF-8 characters can span terminal reads.
+                    pasted = self._paste_buf.decode("utf-8", errors="replace")
                     self._paste_buf.clear()
                     self._in_paste = False
                     events.append(("paste", pasted))
                     continue
                 if len(self._buf) > 6:
-                    data = bytes(self._buf[:-6])
+                    self._paste_buf.extend(self._buf[:-6])
                     del self._buf[:-6]
-                    self._paste_buf.append(data.decode("utf-8", errors="replace"))
                 break
 
             b0 = self._buf[0]
@@ -994,6 +993,7 @@ class SBApp:
         reply_id: int | None = None,
         reset_pages: bool = True,
         scroll_to_bottom: bool = False,
+        refresh_actions: bool = False,
     ) -> None:
         if reset_pages:
             self.post_cursor_stack = [""]
@@ -1027,6 +1027,8 @@ class SBApp:
         except SBError as exc:
             self.set_status(f"打开主题 #{topic_id} 失败: {exc}", "err")
             return
+        previous = None if reset_pages or refresh_actions else self.current_topic
+        self.client.sync_topic_actions(detail, previous)
         self.current_topic = detail
         self.post_scroll = 0
         self._pending_post_scroll_bottom = scroll_to_bottom
@@ -1349,14 +1351,11 @@ class SBApp:
     def _find_reply_by_no(self, floor_no: int) -> ReplyItem | None:
         if not self.current_topic:
             return None
-        for r in self.current_topic.replies:
-            if r.no == floor_no:
-                return r
-            if r.box:
-                for sr in r.box.replies:
-                    if sr.no == floor_no:
-                        return sr
-        return None
+        if self.view == "floor" and self.current_floor_box:
+            for reply in self.current_floor_box.replies:
+                if reply.no == floor_no:
+                    return reply
+        return self.current_topic.find_reply(reply_no=floor_no)
 
     def _preview_image(self, arg: str) -> None:
         if arg.lower() in SUPPORTED_PROTOCOLS:
@@ -1453,19 +1452,19 @@ class SBApp:
 
     def execute_input(self, raw_text: str) -> None:
         text = raw_text.strip()
-        if not text:
-            if self.view == "list" and self.topics and 0 <= self.list_sel < len(self.topics):
-                self.open_topic(self.topics[self.list_sel].topic_id)
-            elif self.view == "notify":
-                self._activate_selected_notify()
-            return
-
         if self.awaiting_login_paste:
             self.awaiting_login_paste = False
             if text:
                 self._import_login_cookie(text)
             else:
                 self.set_status("已取消登录导入。", "warn")
+            return
+
+        if not text:
+            if self.view == "list" and self.topics and 0 <= self.list_sel < len(self.topics):
+                self.open_topic(self.topics[self.list_sel].topic_id)
+            elif self.view == "notify":
+                self._activate_selected_notify()
             return
 
         if text.startswith("/"):
@@ -1564,6 +1563,10 @@ class SBApp:
         save_config(self.cfg)
         self.client = SBClient(self.cfg)
         self.refresh_login_status(quiet=False)
+        if self.current_topic:
+            self.current_topic.my_vote = 0
+            self.current_topic.bookmarked = False
+            self.client.sync_topic_actions(self.current_topic)
 
     def _execute_slash(self, raw: str) -> None:
         parts = raw.split(None, 1)
@@ -1594,7 +1597,7 @@ class SBApp:
             if self.view == "list":
                 self.load_topic_list(reset_pages=False, refresh=True)
             elif self.view == "post" and self.current_topic:
-                self.open_topic(self.current_topic.topic_id, reset_pages=False)
+                self.open_topic(self.current_topic.topic_id, reset_pages=False, refresh_actions=True)
             elif self.view == "notify":
                 self.open_notifications()
             elif self.view == "dm" and self.current_dm:
@@ -1626,6 +1629,9 @@ class SBApp:
             self.login_status = LoginStatus(logged_in=False, state="unconfigured", message="已登出")
             self.unread_notifications = 0
             self.unread_messages = None
+            if self.current_topic:
+                self.current_topic.my_vote = 0
+                self.current_topic.bookmarked = False
             self.set_status("已登出并清除本地 Cookie 与令牌。", "ok")
             return
         if cmd == "/open":
@@ -1718,6 +1724,12 @@ class SBApp:
         if cmd == "/new":
             self._handle_new_topic_flow(arg)
             return
+        if self.view not in ("post", "floor") and cmd in (
+            "/edit", "/reply", "/vote", "/light", "/bookmark", "/floor", "/f",
+        ):
+            # The previous topic can still be cached after going back to the list.
+            self.set_status("请先打开一个帖子。", "warn")
+            return
         if cmd == "/edit":
             self._handle_edit_flow(arg)
             return
@@ -1733,8 +1745,10 @@ class SBApp:
                 fl_no = int(m.group(1))
                 body_txt = m.group(2).strip()
                 target = self._find_reply_by_no(fl_no)
-                uname = target.author.username if target else "火星人"
-                self._submit_reply(f"@{uname} #{fl_no} {body_txt}")
+                if not target or target.deleted:
+                    self.set_status(f"当前页未找到可回复的 #{fl_no} 楼，未发送。", "warn")
+                    return
+                self._submit_reply(f"@{target.author.username} #{fl_no} {body_txt}")
             else:
                 self._submit_reply(arg)
             return
@@ -1743,10 +1757,17 @@ class SBApp:
                 self.set_status("请先打开一个帖子。", "warn")
                 return
             act = arg.lower() if arg else "up"
+            topic = self.current_topic
+            if topic.my_vote:
+                label = "支持" if topic.my_vote > 0 else "反对"
+                self.set_status(f"已{label}，不可重复投票或更改。", "info")
+                return
             try:
-                res = self.client.vote_topic(self.current_topic.topic_id, act)
+                res = self.client.vote_topic(topic.topic_id, act)
+                topic.my_vote = res.data.get("my_vote", 1 if act == "up" else -1)
+                topic.like_count = res.data.get("like_count", topic.like_count)
+                topic.dislike_count = res.data.get("dislike_count", topic.dislike_count)
                 self.set_status(res.message, "ok")
-                self.open_topic(self.current_topic.topic_id, reset_pages=False)
             except SBError as exc:
                 self.set_status(f"投票失败: {exc}", "err")
             return
@@ -1766,8 +1787,9 @@ class SBApp:
                 return
             try:
                 res = self.client.light_reply(target.id, act, topic_id=self.current_topic.topic_id)
+                target.my_light = res.data.get("my_light", 1 if act == "light" else -1)
+                target.light_count = res.data.get("light_count", target.light_count)
                 self.set_status(res.message, "ok")
-                self.open_topic(self.current_topic.topic_id, reset_pages=False)
             except SBError as exc:
                 self.set_status(f"点亮失败: {exc}", "err")
             return
@@ -2355,11 +2377,13 @@ class SBApp:
                 self._click_regions.append(_ClickRegion(2, rc_col, rc_col + max(1, w_it) - 1, act, pld))
                 rc_col += w_it + 1
         elif self.view == "post" and self.current_topic:
+            vote = self.current_topic.my_vote
+            vote_label = "👍已支持" if vote > 0 else "👎已反对" if vote < 0 else "👍支持"
             btns: list[tuple[str, str, Any]] = [
                 (f"{t.tab_active if self.post_only_op else t.muted}[只看楼主]{RESET}", "cmd", "/op"),
                 (f"{t.accent}[布局:{self.post_layout}]{RESET}", "cmd", "/layout"),
                 (f"{t.accent}[顺序:{'倒' if self.post_order == 'desc' else '正'}]{RESET}", "cmd", "/order"),
-                (f"{t.green}[👍支持]{RESET}", "cmd", "/vote up"),
+                (f"{t.muted if vote else t.green}[{vote_label}]{RESET}", "cmd", "/vote up"),
                 (f"{t.yellow}[{'★已藏' if self.current_topic.bookmarked else '☆收藏'}]{RESET}", "cmd", "/bookmark"),
             ]
             if self.post_page_idx > 0:
@@ -2635,6 +2659,9 @@ class SBApp:
         if not self.input_buf:
             shown = f"{t.muted}{pad_display(placeholder, text_box_w)}{RESET}"
             cursor_col = 1 + prompt_w + 1
+        elif self.awaiting_login_paste or re.match(r"\s*/login\s", self.input_buf, re.I):
+            shown = f"{t.muted}{pad_display('********', text_box_w)}{RESET}"
+            cursor_col = 1 + prompt_w + 9
         else:
             prefix = self.input_buf[: self.input_cursor]
             prefix_w = display_width(prefix)

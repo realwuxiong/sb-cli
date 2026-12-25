@@ -456,6 +456,19 @@ class SBClient:
             return self._call_web(self._web.fetch_locked_topic, topic_id, reply=reply, reply_id=reply_id)
         return detail
 
+    def sync_topic_actions(self, detail: TopicDetail, previous: TopicDetail | None = None) -> None:
+        """The public API omits the viewer's vote and bookmark in Cookie mode."""
+        if self._use_cookie_web() and detail.source == "api":
+            if previous and previous.topic_id == detail.topic_id:
+                detail.my_vote = previous.my_vote
+                detail.bookmarked = previous.bookmarked
+                return
+            try:
+                self._web.fetch_topic_actions(detail.topic_id).apply_to(detail)
+            except WebSessionError:
+                # A failed toolbar lookup should not prevent reading a public post.
+                pass
+
     def fetch_floor_box(
         self,
         topic_id: int,
@@ -776,6 +789,8 @@ class SBClient:
             payload={"action": act},
             require_auth=True,
         )
+        if not data or data.get("ok") == 0 or data.get("error"):
+            raise SBError(str(data.get("message") or data.get("error_description") or "服务器未确认投票，请刷新查看。"))
         verb = "已支持" if act == "up" else "已反对"
         return ActionResult(
             ok=True,
@@ -801,7 +816,7 @@ class SBClient:
 
     def bookmark_topic(self, topic_id: int, *, on: bool = True) -> ActionResult:
         if self._use_cookie_web():
-            res = self._call_web(self._web.bookmark_topic, topic_id)
+            res = self._call_web(self._web.bookmark_topic, topic_id, on=on)
             return ActionResult(ok=True, message=str(res.get("message") or "收藏状态已更新"), data=res)
         data = self._api_request(
             f"/topics/{int(topic_id)}/bookmark/",

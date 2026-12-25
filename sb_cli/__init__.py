@@ -1,3 +1,3 @@
 """sb.sb (烧饼论坛) CLI & TUI tool."""
 
-__version__ = "0.2.19"
+__version__ = "0.2.20"

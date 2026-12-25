@@ -68,8 +68,8 @@ sb
 | `/new [版块]` | 调用 `$EDITOR` 编写并发布新主题 |
 | `/reply [#楼层] <内容>` | 在当前帖子发表回复（也可直接输入回车） |
 | `/edit [#楼层]` | 编辑自己的主题或指定楼层回复 |
-| `/vote [up\|down]` | 支持或反对当前主题 |
-| `/light <#楼层>` | 点亮指定楼层回复 |
+| `/vote [up\|down]` | 支持或反对当前主题。投票后不可更改，工具栏会显示“已支持”或“已反对” |
+| `/light <#楼层> [unlight]` | 点亮或点灭指定楼层回复 |
 | `/bookmark [off]` | 收藏或取消收藏当前主题 |
 | `/floor <#楼层>` | 展开指定一级楼层的全部楼中楼 |
 | `/layout [tree\|flat]` | 切换楼中楼 / 简洁版布局 |
@@ -131,7 +131,7 @@ sb reply 30606 "前排支持"               # 回复主题
 sb reply 30606 --to 2 "同意楼上"        # 回复 2 楼（自动进入楼中楼）
 sb edit 30606 -e                       # 用 $EDITOR 编辑自己的主题
 sb vote 30606 up                       # 支持主题
-sb light 513025 light                  # 点亮回帖
+sb light 513025 light --topic-id 30606 # 点亮回帖（Cookie 模式需指定主题 ID）
 sb bookmark 30606                      # 收藏主题
 sb user 1 -t topics                    # 查看 UID 1 用户资料与主题
 sb user 1 -t replies                   # 查看 UID 1 历史回帖

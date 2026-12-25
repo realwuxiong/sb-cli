@@ -187,6 +187,82 @@ def extract_forms_from_html(html_text: str) -> list[ParsedForm]:
     return parser.forms
 
 
+def _div_contents(source: str, css_class: str) -> str:
+    """Extract the div body even with nested divs and omitted </li> tags."""
+    opening = re.search(rf'<div\s+class="{re.escape(css_class)}"[^>]*>', source)
+    if not opening:
+        return ""
+    depth = 1
+    for tag in re.compile(r'</?div\b[^>]*>', re.I).finditer(source, opening.end()):
+        depth += -1 if tag[0].startswith("</") else 1
+        if not depth:
+            return source[opening.end():tag.start()]
+    return ""
+
+
+class _TopicActions(_FormExtractor):
+    """sb.sb replaces both vote forms with read-only spans after a vote."""
+
+    def __init__(self, source: str) -> None:
+        super().__init__()
+        self.my_vote = 0
+        self.bookmarked: bool | None = None
+        self.disabled: dict[str, str] = {}
+        self.counts: dict[str, int] = {}
+        self._action = ""
+        self._in_label = False
+        self.feed(_div_contents(source, "topic-actions") or source)
+        self.close()
+        for form in self.forms:
+            if re.search(r"/t/\d+/bookmark/$", form.action) and form.fields.get("bookmark") in ("0", "1"):
+                self.bookmarked = form.fields["bookmark"] == "0"
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        super().handle_starttag(tag, attrs)
+        if tag not in ("span", "button"):
+            return
+        attr = dict(attrs)
+        classes = (attr.get("class") or "").split()
+        if "topic-action-label" in classes and self._action:
+            self._in_label = True
+            self.counts[self._action] = 0
+            return
+        for action in ("up", "down", "save"):
+            if f"topic-action--{action}" not in classes:
+                continue
+            self._action = action
+            active = "is-on" in classes or attr.get("aria-pressed") == "true"
+            if action == "save":
+                self.bookmarked = active
+            elif active:
+                self.my_vote = 1 if action == "up" else -1
+            if "is-off" in classes or "disabled" in attr:
+                self.disabled[action] = attr.get("title") or "当前无法执行该操作"
+            break
+
+    def handle_data(self, data: str) -> None:
+        super().handle_data(data)
+        if self._in_label:
+            number = re.search(r"\d[\d,.]*[KkWwMm]?", data)
+            if number:
+                self.counts[self._action] = _parse_int_abbrev(number[0]) or 0
+
+    def handle_endtag(self, tag: str) -> None:
+        super().handle_endtag(tag)
+        if tag == "span" and self._in_label:
+            self._in_label = False
+            self._action = ""
+
+    def apply_to(self, detail: TopicDetail) -> None:
+        detail.my_vote = self.my_vote
+        if self.bookmarked is not None:
+            detail.bookmarked = self.bookmarked
+        if detail.source == "web":
+            detail.like_count = self.counts.get("up", 0)
+            detail.dislike_count = self.counts.get("down", 0)
+            detail.bookmark_count = self.counts.get("save", 0)
+
+
 def _decode_body(raw_bytes: bytes, content_encoding: str | None) -> str:
     data = raw_bytes
     if content_encoding and "gzip" in content_encoding.lower():
@@ -513,8 +589,7 @@ def parse_web_topic_html(html_text: str, topic_id: int, *, base_url: str = "http
         m_tm = re.search(r'<time[^>]*datetime="([^"]+)"', chunk)
         created_at = m_tm.group(1) if m_tm else ""
 
-        m_body = re.search(r'<div class="post-content"[^>]*>(.*?)</div>(?=\s*<div class="post-(?:actions|sig)|<div class="floor-box"|</div>\s*</li>|$)', chunk, re.S)
-        b_html = m_body.group(1) if m_body else ""
+        b_html = _div_contents(chunk, "post-content")
 
         if idx == 0 and rno == 0:
             op_author = author
@@ -575,7 +650,7 @@ def parse_web_topic_html(html_text: str, topic_id: int, *, base_url: str = "http
             )
         )
 
-    return TopicDetail(
+    detail = TopicDetail(
         topic_id=topic_id,
         title=title or f"主题 #{topic_id}",
         url=f"{base_url.rstrip('/')}/t/{topic_id}/",
@@ -594,6 +669,8 @@ def parse_web_topic_html(html_text: str, topic_id: int, *, base_url: str = "http
         images=all_images,
         source="web",
     )
+    _TopicActions(html_text).apply_to(detail)
+    return detail
 
 
 def parse_web_notifications_html(html_text: str, *, base_url: str = "https://sb.sb") -> NotificationPage:
@@ -1089,78 +1166,95 @@ class SBWebSession:
             return {"ok": True, "id": tid, "url": final_url2, "message": "发帖成功"}
         raise WebSessionError(f"发帖失败（HTTP {st}）")
 
-    def _trigger_topic_action(self, topic_id: int, keyword_tokens: tuple[str, ...], label: str) -> dict[str, Any]:
-        page_path = f"/t/{int(topic_id)}/"
-        status, final_url, _, html_text = self._request(page_path)
-        if "/login/" in final_url:
-            raise WebAuthExpiredError("Cookie 已失效。")
+    def _action_page(self, path: str) -> str:
+        status, final_url, _, body = self._request(path)
+        uid = re.search(r"window\.BBS_UID\s*=\s*(\d+)", body)
+        if status == 401 or "/login/" in final_url or (uid and uid[1] == "0"):
+            raise WebAuthExpiredError("Cookie 已失效，请使用 /login 重新登录。")
         if status != 200:
-            raise WebSessionError(f"无法打开主题 #{topic_id}（HTTP {status}）。")
-        forms = extract_forms_from_html(html_text)
-        target_form: ParsedForm | None = None
-        for f in forms:
-            hay = f"{f.action} {f.css_class} {f.raw_text}".lower()
-            if any(tok in hay for tok in keyword_tokens):
-                target_form = f
-                break
-        if not target_form:
-            raise WebSessionError(f"当前页面未找到「{label}」按钮（可能已操作过或无权限）。")
-        st, _, jdata, _ = self._submit_form(target_form, overrides={}, page_url=page_path, ajax=True)
-        if jdata is not None:
-            if jdata.get("ok"):
-                return {"ok": True, "message": str(jdata.get("message") or f"{label}成功"), **jdata}
-            raise WebSessionError(str(jdata.get("message") or f"{label}失败"))
-        if st < 400:
-            return {"ok": True, "message": f"{label}成功"}
-        raise WebSessionError(f"{label}失败（HTTP {st}）")
+            raise WebSessionError(f"无法打开主题（HTTP {status}）。")
+        return body
+
+    def fetch_topic_actions(self, topic_id: int) -> _TopicActions:
+        return _TopicActions(self._action_page(f"/t/{int(topic_id)}/"))
+
+    def _action_form(
+        self, forms: list[ParsedForm], path: str, action: str = "", label: str = "",
+    ) -> ParsedForm | None:
+        for form in forms:
+            if form.method != "POST" or form.action not in (path, self.base_url + path):
+                continue
+            if not action:
+                return form
+            # A submit button may carry the action instead of a hidden input.
+            choices = [value for name, value, _ in form.buttons if name == "action"]
+            if "action" in form.fields:
+                choices = [form.fields["action"]]
+            if action in choices or (not choices and label and form.raw_text.startswith(label)):
+                return form
+        return None
+
+    def _submit_action(
+        self, form: ParsedForm, page_path: str, fields: dict[str, str], label: str,
+    ) -> dict[str, Any]:
+        status, _, data, _ = self._submit_form(form, overrides=fields, page_url=page_path, ajax=True)
+        if status == 401:
+            raise WebAuthExpiredError("Cookie 已失效，请使用 /login 重新登录。")
+        if not data or not 200 <= status < 300 or data.get("ok") != 1:
+            error = (data or {}).get("message") or (data or {}).get("error_description")
+            raise WebSessionError(str(error or f"服务器未确认{label}（HTTP {status}），请刷新查看。"))
+        return {**data, "message": str(data.get("message") or f"已{label}")}
 
     def vote_topic(self, topic_id: int, action: str = "up") -> dict[str, Any]:
-        # Live sb.sb uses action='/t/{id}/like/' with text '支持' or '反对'
+        if action not in ("up", "down"):
+            raise WebSessionError("投票动作仅支持 up（支持）或 down（反对）。")
         page_path = f"/t/{int(topic_id)}/"
-        status, final_url, _, html_text = self._request(page_path)
-        if "/login/" in final_url:
-            raise WebAuthExpiredError("Cookie 已失效。")
-        if status != 200:
-            raise WebSessionError(f"无法打开主题 #{topic_id}（HTTP {status}）。")
         label = "支持" if action == "up" else "反对"
-        forms = extract_forms_from_html(html_text)
-        target_form = next(
-            (f for f in forms if "/like/" in f.action and (label in f.raw_text or f.fields.get("action") == action)),
-            None,
-        )
-        if not target_form:
-            raise WebSessionError(f"当前页面未找到「{label}」按钮（可能已投票或不能给自己的主题投票）。")
-        st, _, jdata, _ = self._submit_form(target_form, overrides={}, page_url=page_path, ajax=True)
-        if jdata is not None:
-            if jdata.get("ok"):
-                return {"ok": True, "message": str(jdata.get("message") or f"已{label}"), **jdata}
-            raise WebSessionError(str(jdata.get("message") or f"{label}失败"))
-        if st < 400:
-            return {"ok": True, "message": f"已{label}"}
-        raise WebSessionError(f"{label}失败（HTTP {st}）")
+        vote = 1 if action == "up" else -1
+        actions = self.fetch_topic_actions(topic_id)
+        if actions.my_vote == vote:
+            data = {"ok": True, "message": actions.disabled.get(action) or f"已{label}，无需重复投票"}
+        else:
+            if actions.my_vote or action in actions.disabled:
+                raise WebSessionError(actions.disabled.get(action) or "已投票，不能更改。")
+            form = self._action_form(actions.forms, page_path + "like/", action, label)
+            if not form:
+                raise WebSessionError(f"此帖当前无法{label}，请检查账号权限或帖子状态。")
+            data = self._submit_action(form, page_path, {"action": action}, label)
+            actions = _TopicActions(data.get("html") or "")
+        data["my_vote"] = actions.my_vote or vote
+        for key, name in (("up", "like_count"), ("down", "dislike_count")):
+            if key in actions.counts:
+                data.setdefault(name, actions.counts[key])
+        return data
 
-    def bookmark_topic(self, topic_id: int) -> dict[str, Any]:
-        return self._trigger_topic_action(topic_id, (f"/t/{int(topic_id)}/bookmark/", "topic-action--save"), "收藏")
+    def bookmark_topic(self, topic_id: int, *, on: bool = True) -> dict[str, Any]:
+        page_path = f"/t/{int(topic_id)}/"
+        actions = self.fetch_topic_actions(topic_id)
+        label = "收藏" if on else "取消收藏"
+        if actions.bookmarked is on:
+            return {"ok": True, "bookmarked": on, "message": "已收藏" if on else "该主题尚未收藏"}
+        form = self._action_form(actions.forms, page_path + "bookmark/")
+        if not form or "save" in actions.disabled:
+            raise WebSessionError(actions.disabled.get("save") or f"此帖当前无法{label}。")
+        data = self._submit_action(form, page_path, {"bookmark": "1" if on else "0"}, label)
+        data.setdefault("bookmarked", on)
+        return data
 
     def light_reply(self, reply_id: int, topic_id: int | None = None, action: str = "light") -> dict[str, Any]:
         if topic_id is None:
-            raise WebSessionError("Cookie 模式下点亮回帖请先打开对应主题（TUI 中用 /light <#楼层>）。")
-        page_path = f"/t/{int(topic_id)}/"
-        _, final_url, _, html_text = self._request(page_path)
-        if "/login/" in final_url:
-            raise WebAuthExpiredError("Cookie 已失效。")
-        forms = extract_forms_from_html(html_text)
-        target_form = next((f for f in forms if f"/reply/{int(reply_id)}/light/" in f.action), None)
-        if not target_form:
-            raise WebSessionError(f"未找到回帖 #{reply_id} 的点亮按钮。")
-        st, _, jdata, _ = self._submit_form(target_form, overrides={"action": action}, page_url=page_path, ajax=True)
-        if jdata is not None:
-            if jdata.get("ok"):
-                return {"ok": True, "message": str(jdata.get("message") or "点亮成功"), **jdata}
-            raise WebSessionError(str(jdata.get("message") or "点亮失败"))
-        if st < 400:
-            return {"ok": True, "message": "操作成功"}
-        raise WebSessionError(f"点亮失败（HTTP {st}）")
+            raise WebSessionError("Cookie 模式请用 --topic-id 指定主题 ID，或在帖子中输入 /light <#楼层>。")
+        page_path = f"/t/{int(topic_id)}/?reply_id={int(reply_id)}"
+        forms = extract_forms_from_html(self._action_page(page_path))
+        label = "点亮" if action == "light" else "点灭"
+        form = self._action_form(forms, f"/reply/{int(reply_id)}/light/", action, label)
+        if not form:
+            raise WebSessionError(f"回帖 #{reply_id} 当前无法{label}。")
+        data = self._submit_action(form, page_path, {"action": action}, label)
+        count = re.search(r'class="reply-light-count"[^>]*>\s*([\d,]+)', data.get("html") or "")
+        if count:
+            data.setdefault("light_count", _parse_int_abbrev(count[1]))
+        return data
 
     def fetch_user_message_token(self, uid: int) -> str:
         status, final_url, _, body = self._request(f"/u/{int(uid)}/")

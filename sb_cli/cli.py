@@ -416,22 +416,16 @@ def cmd_reply(args: argparse.Namespace) -> int:
         print(paint("错误: 回复内容不能为空。", Style.RED), file=sys.stderr)
         return 1
     if args.to is not None:
-        # Look up floor author username for `@name #N `
-        uname = "火星人"
         try:
             detail = client.fetch_topic(tid, reply=args.to)
-            for r in detail.replies:
-                if r.no == args.to:
-                    uname = r.author.username
-                    break
-                if r.box:
-                    for sr in r.box.replies:
-                        if sr.no == args.to:
-                            uname = sr.author.username
-                            break
-        except SBError:
-            pass
-        body = f"@{uname} #{args.to} {body}"
+        except SBError as exc:
+            print(paint(f"获取目标楼层失败，未发送回复。{exc}", Style.RED), file=sys.stderr)
+            return 1
+        target = detail.find_reply(reply_no=args.to)
+        if not target or target.deleted:
+            print(paint(f"未找到可回复的 #{args.to} 楼，未发送。", Style.RED), file=sys.stderr)
+            return 1
+        body = f"@{target.author.username} #{args.to} {body}"
 
     try:
         res = client.post_reply(tid, body)
@@ -544,7 +538,7 @@ def cmd_light(args: argparse.Namespace) -> int:
     cfg = load_config()
     client = SBClient(cfg, timeout=args.timeout)
     try:
-        res = client.light_reply(args.reply_id, args.action)
+        res = client.light_reply(args.reply_id, args.action, topic_id=args.topic_id)
     except SBError as exc:
         print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
         return 1
@@ -1212,6 +1206,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_light = sub.add_parser("light", help="点亮或点灭回帖（需登录）")
     p_light.add_argument("reply_id", type=int, help="回帖 ID")
     p_light.add_argument("action", nargs="?", default="light", choices=["light", "unlight"], help="light / unlight")
+    p_light.add_argument("--topic-id", type=int, help="回帖所属主题 ID（Cookie 模式必填）")
     p_light.set_defaults(func=cmd_light)
 
     # bookmark
