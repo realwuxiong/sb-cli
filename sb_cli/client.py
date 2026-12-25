@@ -542,6 +542,62 @@ class SBClient:
                 pass
         return prof
 
+    def fetch_user_topics(
+        self,
+        uid: int,
+        *,
+        forum: str = "",
+        cursor: str = "",
+        limit: int = 30,
+    ) -> TopicListPage:
+        """Fetch topics authored by `uid`, including off-topic (水区) posts.
+
+        `/api/v1/topics/?author=<uid>` omits `off-topic` unless `forum=off-topic`
+        is explicitly requested. In Cookie web mode, `/u/<uid>/` returns the full
+        chronological topic list across all forums with web page cursors. Outside
+        Cookie mode (or on web fallback), merge default and `off-topic` API pages.
+        """
+        f_slug = normalize_forum(forum) if forum else ""
+        if f_slug:
+            return self.fetch_topics(author=uid, forum=f_slug, sort="post", cursor=cursor, limit=limit)
+
+        uid_i = int(uid)
+        if self._use_cookie_web() or cursor.startswith(f"/u/{uid_i}/"):
+            path = cursor or f"/u/{uid_i}/"
+            try:
+                return self._call_web(self._web.fetch_list_page, path, source="user_topics")
+            except AuthRequiredError:
+                raise
+            except SBError:
+                if cursor.startswith("/u/"):
+                    raise
+
+        if cursor:
+            return self.fetch_topics(author=uid_i, sort="post", cursor=cursor, limit=limit)
+
+        base_page = self.fetch_topics(author=uid_i, sort="post", limit=limit)
+        try:
+            water_page = self.fetch_topics(author=uid_i, forum="off-topic", sort="post", limit=limit)
+        except SBError:
+            return base_page
+
+        if not water_page.topics:
+            return base_page
+
+        merged: dict[int, TopicSummary] = {}
+        for item in (*base_page.topics, *water_page.topics):
+            merged.setdefault(item.topic_id, item)
+        ordered = sorted(merged.values(), key=lambda t: (t.created_ts, t.topic_id), reverse=True)
+        total = max(len(ordered), base_page.total + water_page.total)
+        return TopicListPage(
+            topics=ordered[: max(1, int(limit))],
+            sort="post",
+            forum="",
+            total=total,
+            next_cursor=base_page.next_cursor or water_page.next_cursor,
+            source=base_page.source,
+        )
+
     def fetch_user_replies(self, uid: int, *, cursor: str = "", limit: int = 20) -> tuple[list[UserReplySummary], int, str]:
         params: dict[str, Any] = {"limit": max(1, min(50, int(limit)))}
         if cursor:

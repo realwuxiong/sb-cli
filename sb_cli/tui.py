@@ -661,7 +661,13 @@ class SBApp:
         self.current_user: UserProfile | None = None
         self.user_tab: str = "topics"  # "topics" | "replies"
         self.user_topics: list[TopicSummary] = []
+        self.user_topics_cursor_stack: list[str] = [""]
+        self.user_topics_page_idx: int = 0
+        self.user_topics_next_cursor: str = ""
         self.user_replies: list[UserReplySummary] = []
+        self.user_replies_cursor_stack: list[str] = [""]
+        self.user_replies_page_idx: int = 0
+        self.user_replies_next_cursor: str = ""
         self.user_scroll: int = 0
 
         # Notifications & DM state
@@ -1064,6 +1070,42 @@ class SBApp:
         self._push_view("floor")
         self.set_status(f"主题 #{self.current_topic.topic_id} 第 #{floor_no} 楼（{box.total} 条楼中楼）", "ok")
 
+    def _load_user_topics_page(self, *, announce: bool = True) -> None:
+        u = self.current_user
+        if not u or u.locked:
+            return
+        cur = self.user_topics_cursor_stack[self.user_topics_page_idx] if self.user_topics_page_idx < len(self.user_topics_cursor_stack) else ""
+        try:
+            page = self.client.fetch_user_topics(u.uid, cursor=cur, limit=50)
+        except SBError as exc:
+            if announce:
+                self.set_status(f"加载用户主题第 {self.user_topics_page_idx + 1} 页失败: {exc}", "err")
+            return
+        self.user_topics = page.topics
+        self.user_topics_next_cursor = page.next_cursor
+        self.user_scroll = 0
+        if announce:
+            tail = "（/next 下一页）" if page.next_cursor else "（已是末页）"
+            self.set_status(f"{u.username} 的主题 · 第 {self.user_topics_page_idx + 1} 页（{len(page.topics)} 条）{tail}", "ok")
+
+    def _load_user_replies_page(self, *, announce: bool = True) -> None:
+        u = self.current_user
+        if not u or u.locked:
+            return
+        cur = self.user_replies_cursor_stack[self.user_replies_page_idx] if self.user_replies_page_idx < len(self.user_replies_cursor_stack) else ""
+        try:
+            replies, _, nxt = self.client.fetch_user_replies(u.uid, cursor=cur, limit=50)
+        except SBError as exc:
+            if announce:
+                self.set_status(f"加载用户回帖第 {self.user_replies_page_idx + 1} 页失败: {exc}", "err")
+            return
+        self.user_replies = replies
+        self.user_replies_next_cursor = nxt
+        self.user_scroll = 0
+        if announce:
+            tail = "（/next 下一页）" if nxt else "（已是末页）"
+            self.set_status(f"{u.username} 的回帖 · 第 {self.user_replies_page_idx + 1} 页（{len(replies)} 条）{tail}", "ok")
+
     def open_user(self, uid: int) -> None:
         try:
             prof = self.client.fetch_user(uid)
@@ -1074,18 +1116,19 @@ class SBApp:
         self.user_tab = "topics"
         self.user_scroll = 0
         self.user_topics = []
+        self.user_topics_cursor_stack = [""]
+        self.user_topics_page_idx = 0
+        self.user_topics_next_cursor = ""
         self.user_replies = []
+        self.user_replies_cursor_stack = [""]
+        self.user_replies_page_idx = 0
+        self.user_replies_next_cursor = ""
         if not prof.locked:
-            try:
-                self.user_topics = self.client.fetch_topics(author=uid, limit=25).topics
-            except SBError:
-                pass
-            try:
-                self.user_replies, _, _ = self.client.fetch_user_replies(uid, limit=25)
-            except SBError:
-                pass
+            self._load_user_topics_page(announce=False)
+            self._load_user_replies_page(announce=False)
         self._push_view("user")
-        self.set_status(f"用户主页: {prof.username} (UID {prof.uid})", "ok")
+        tail = " · /next 翻页" if self.user_topics_next_cursor else ""
+        self.set_status(f"用户主页: {prof.username} (UID {prof.uid}) · 主题本页 {len(self.user_topics)} 条{tail}", "ok")
 
     def open_notifications(self, tab: str | None = None) -> None:
         target_tab = tab or self.notify_tab
@@ -1965,6 +2008,23 @@ class SBApp:
                 self.post_cursor_stack.append(self.current_topic.next_cursor)
             self.post_page_idx += 1
             self.open_topic(self.current_topic.topic_id, reset_pages=False)
+        elif self.view == "user" and self.current_user:
+            if self.user_tab == "topics":
+                if not self.user_topics_next_cursor:
+                    self.set_status("已经是主题最后一页。", "info")
+                    return
+                if self.user_topics_page_idx + 1 >= len(self.user_topics_cursor_stack):
+                    self.user_topics_cursor_stack.append(self.user_topics_next_cursor)
+                self.user_topics_page_idx += 1
+                self._load_user_topics_page()
+            else:
+                if not self.user_replies_next_cursor:
+                    self.set_status("已经是回帖最后一页。", "info")
+                    return
+                if self.user_replies_page_idx + 1 >= len(self.user_replies_cursor_stack):
+                    self.user_replies_cursor_stack.append(self.user_replies_next_cursor)
+                self.user_replies_page_idx += 1
+                self._load_user_replies_page()
 
     def _page_prev(self) -> None:
         if self.view == "list":
@@ -1979,6 +2039,19 @@ class SBApp:
                 return
             self.post_page_idx -= 1
             self.open_topic(self.current_topic.topic_id, reset_pages=False)
+        elif self.view == "user" and self.current_user:
+            if self.user_tab == "topics":
+                if self.user_topics_page_idx <= 0:
+                    self.set_status("已经是主题第 1 页。", "info")
+                    return
+                self.user_topics_page_idx -= 1
+                self._load_user_topics_page()
+            else:
+                if self.user_replies_page_idx <= 0:
+                    self.set_status("已经是回帖第 1 页。", "info")
+                    return
+                self.user_replies_page_idx -= 1
+                self._load_user_replies_page()
 
     def _page_last(self) -> None:
         if self.view == "post" and self.current_topic:
@@ -2089,7 +2162,63 @@ class SBApp:
                     self.set_status(f"单次最多向后翻 {max_hops} 页，当前已到回复第 {self.post_page_idx + 1} 页。", "warn")
             return
 
-        self.set_status("当前视图不支持 /page 翻页（首页列表和帖子详情页可用）。", "warn")
+        if self.view == "user" and self.current_user:
+            uid = self.current_user.uid
+            if self.user_tab == "topics":
+                if target_idx == self.user_topics_page_idx:
+                    self.set_status(f"当前已在主题第 {target_page} 页。", "info")
+                    return
+                if self.user_topics_next_cursor.startswith(f"/u/{uid}/") or (
+                    self.user_topics_page_idx > 0 and self.user_topics_cursor_stack[self.user_topics_page_idx].startswith(f"/u/{uid}/")
+                ):
+                    while len(self.user_topics_cursor_stack) <= target_idx:
+                        pno = len(self.user_topics_cursor_stack) + 1
+                        self.user_topics_cursor_stack.append(f"/u/{uid}/topics/page/{pno}/#tabs")
+                    self.user_topics_page_idx = target_idx
+                    self._load_user_topics_page()
+                    return
+                if target_idx < len(self.user_topics_cursor_stack):
+                    self.user_topics_page_idx = target_idx
+                    self._load_user_topics_page()
+                    return
+                furthest_u = len(self.user_topics_cursor_stack) - 1
+                if self.user_topics_page_idx != furthest_u:
+                    self.user_topics_page_idx = furthest_u
+                    self._load_user_topics_page(announce=False)
+                hops = 0
+                while self.user_topics_page_idx < target_idx and self.user_topics_next_cursor and hops < 25:
+                    nxt = self.user_topics_next_cursor
+                    if self.user_topics_page_idx + 1 >= len(self.user_topics_cursor_stack):
+                        self.user_topics_cursor_stack.append(nxt)
+                    self.user_topics_page_idx += 1
+                    self._load_user_topics_page(announce=False)
+                    hops += 1
+                self.set_status(f"{self.current_user.username} 的主题 · 第 {self.user_topics_page_idx + 1} 页（{len(self.user_topics)} 条）", "ok")
+                return
+            else:
+                if target_idx == self.user_replies_page_idx:
+                    self.set_status(f"当前已在回帖第 {target_page} 页。", "info")
+                    return
+                if target_idx < len(self.user_replies_cursor_stack):
+                    self.user_replies_page_idx = target_idx
+                    self._load_user_replies_page()
+                    return
+                furthest_r = len(self.user_replies_cursor_stack) - 1
+                if self.user_replies_page_idx != furthest_r:
+                    self.user_replies_page_idx = furthest_r
+                    self._load_user_replies_page(announce=False)
+                hops = 0
+                while self.user_replies_page_idx < target_idx and self.user_replies_next_cursor and hops < 25:
+                    nxt = self.user_replies_next_cursor
+                    if self.user_replies_page_idx + 1 >= len(self.user_replies_cursor_stack):
+                        self.user_replies_cursor_stack.append(nxt)
+                    self.user_replies_page_idx += 1
+                    self._load_user_replies_page(announce=False)
+                    hops += 1
+                self.set_status(f"{self.current_user.username} 的回帖 · 第 {self.user_replies_page_idx + 1} 页（{len(self.user_replies)} 条）", "ok")
+                return
+
+        self.set_status("当前视图不支持 /page 翻页（首页列表、帖子详情页和用户主页可用）。", "warn")
 
     def _select_tab(self, idx: int) -> None:
         target_idx = idx % len(TUI_TABS)
@@ -2914,13 +3043,19 @@ class SBApp:
             if u.growth is not None:
                 stats += f" | 成长值 🚀{u.growth}"
             lines.append(f" {t.muted}{stats}{RESET}")
-        t_lbl = f"{t.tab_active} 主题({len(self.user_topics)}) {RESET}" if self.user_tab == "topics" else f"{t.muted} 主题({len(self.user_topics)}) {RESET}"
-        r_lbl = f"{t.tab_active} 回帖({len(self.user_replies)}) {RESET}" if self.user_tab == "replies" else f"{t.muted} 回帖({len(self.user_replies)}) {RESET}"
+        t_txt = f" 主题({len(self.user_topics)}/{u.topic_count}) " if u.topic_count else f" 主题({len(self.user_topics)}) "
+        r_txt = f" 回帖({len(self.user_replies)}/{u.reply_count}) " if u.reply_count else f" 回帖({len(self.user_replies)}) "
+        t_lbl = f"{t.tab_active}{t_txt}{RESET}" if self.user_tab == "topics" else f"{t.muted}{t_txt}{RESET}"
+        r_lbl = f"{t.tab_active}{r_txt}{RESET}" if self.user_tab == "replies" else f"{t.muted}{r_txt}{RESET}"
+        cur_pg = (self.user_topics_page_idx + 1) if self.user_tab == "topics" else (self.user_replies_page_idx + 1)
+        has_next = bool(self.user_topics_next_cursor if self.user_tab == "topics" else self.user_replies_next_cursor)
+        pg_note = f"  {t.muted}第 {cur_pg} 页" + (" · /next 翻页" if has_next else "") + RESET
         tab_line_idx = len(lines)
-        lines.append(f" {t_lbl}  {r_lbl}")
+        lines.append(f" {t_lbl}  {r_lbl}{pg_note}")
         lines.append(f" {t.divider}{'─' * max(20, cols - 2)}{RESET}")
 
         item_actions: dict[int, tuple[str, Any]] = {}
+        pager_regions: list[tuple[int, int, int, str, Any]] = []
         if self.user_tab == "topics":
             for it in self.user_topics:
                 ts = format_relative_time(it.active_ts, it.created_at[:10])
@@ -2934,6 +3069,28 @@ class SBApp:
                 item_actions[len(lines)] = ("open_topic_reply", (r.topic_id, r.no))
                 lines.append(f"    {t.muted}{truncate_display(' '.join(r.excerpt.splitlines()), cols - 6)}{RESET}")
 
+        if cur_pg > 1 or has_next:
+            lines.append("")
+            pager_line_idx = len(lines)
+            parts: list[str] = ["  "]
+            col_pos = 3
+            if cur_pg > 1:
+                prev_btn = "[ ◀ 上一页 ]"
+                parts.append(f"{t.accent}{prev_btn}{RESET}  ")
+                pw = display_width(prev_btn)
+                pager_regions.append((pager_line_idx, col_pos, col_pos + pw - 1, "user_prev", None))
+                col_pos += pw + 2
+            pg_mid = f"第 {cur_pg} 页"
+            parts.append(f"{t.muted}{pg_mid}{RESET}")
+            col_pos += display_width(pg_mid)
+            if has_next:
+                next_btn = "[ 下一页 ▶ ]"
+                parts.append(f"  {t.accent}{next_btn}{RESET}")
+                col_pos += 2
+                nw = display_width(next_btn)
+                pager_regions.append((pager_line_idx, col_pos, col_pos + nw - 1, "user_next", None))
+            lines.append("".join(parts))
+
         max_s = max(0, len(lines) - height)
         self.user_scroll = max(0, min(self.user_scroll, max_s))
         # Register click regions for visible user tabs & topic/reply rows
@@ -2946,6 +3103,9 @@ class SBApp:
         for li, (act, pld) in item_actions.items():
             if self.user_scroll <= li < self.user_scroll + height:
                 self._click_regions.append(_ClickRegion(4 + (li - self.user_scroll), 1, cols, act, pld))
+        for li, c0, c1, act, pld in pager_regions:
+            if self.user_scroll <= li < self.user_scroll + height:
+                self._click_regions.append(_ClickRegion(4 + (li - self.user_scroll), c0, c1, act, pld))
         return lines[self.user_scroll : self.user_scroll + height]
 
     def _render_notify_body(self, cols: int, height: int) -> list[str]:
@@ -3489,6 +3649,8 @@ class SBApp:
                 self.post_scroll += 15
             elif self.view == "floor":
                 self.floor_scroll += 15
+            elif self.view == "user":
+                self.user_scroll += 15
             elif self.view == "dm":
                 self.dm_scroll += 15
             elif self.view == "status":
@@ -3501,6 +3663,8 @@ class SBApp:
                 self.post_scroll = max(0, self.post_scroll - 15)
             elif self.view == "floor":
                 self.floor_scroll = max(0, self.floor_scroll - 15)
+            elif self.view == "user":
+                self.user_scroll = max(0, self.user_scroll - 15)
             elif self.view == "dm":
                 self.dm_scroll = max(0, self.dm_scroll - 15)
             elif self.view == "status":
@@ -3562,6 +3726,10 @@ class SBApp:
                 elif act == "user_tab":
                     self.user_tab = str(pld)
                     self.user_scroll = 0
+                elif act == "user_prev":
+                    self._page_prev()
+                elif act == "user_next":
+                    self._page_next()
                 elif act == "notify":
                     self.open_notifications(str(pld) if pld else "all")
                 elif act == "notify_tab":

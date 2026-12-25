@@ -1176,6 +1176,124 @@ class TestCookieWebMode(unittest.TestCase):
             self.assertEqual(app.special_mode, "")
             self.assertEqual(app.topics[0].title, "Home")
 
+    def test_fetch_user_topics_includes_off_topic_and_paginates(self) -> None:
+        from sb_cli.parsers import TopicListPage, TopicSummary
+
+        # 1) Cookie mode: routes to /u/<uid>/ web page (which includes off-topic)
+        cfg_cookie = Config(cookie="__Host-bbs_session=tok123")
+        client_cookie = SBClient(cfg_cookie)
+        page1 = TopicListPage(
+            topics=[
+                TopicSummary(topic_id=30996, title="又是周五，舒服了", forum_slug="off-topic", forum_name="水区", created_ts=200.0),
+                TopicSummary(topic_id=26449, title="还没下班", forum_slug="jobs", forum_name="职场", created_ts=150.0),
+            ],
+            next_cursor="/u/65/topics/page/2/#tabs",
+            source="user_topics",
+        )
+        page2 = TopicListPage(
+            topics=[
+                TopicSummary(topic_id=25485, title="快过年了", forum_slug="off-topic", forum_name="水区", created_ts=100.0),
+            ],
+            next_cursor="",
+            source="user_topics",
+        )
+        with mock.patch.object(client_cookie._web, "fetch_list_page", side_effect=[page1, page2]) as web_mock:
+            res1 = client_cookie.fetch_user_topics(65)
+            self.assertEqual([t.topic_id for t in res1.topics], [30996, 26449])
+            self.assertEqual(res1.next_cursor, "/u/65/topics/page/2/#tabs")
+            res2 = client_cookie.fetch_user_topics(65, cursor=res1.next_cursor)
+            self.assertEqual([t.topic_id for t in res2.topics], [25485])
+            self.assertEqual(web_mock.call_args_list[0].args[0], "/u/65/")
+            self.assertEqual(web_mock.call_args_list[1].args[0], "/u/65/topics/page/2/#tabs")
+
+        # 2) Non-Cookie mode: merges default /topics/?author=uid with forum=off-topic
+        cfg_api = Config(access_token="oidc_tok", token_expires_at=time.time() + 3600)
+        client_api = SBClient(cfg_api)
+
+        def _fake_fetch_topics(**kwargs):
+            if kwargs.get("forum") == "off-topic":
+                return TopicListPage(
+                    topics=[
+                        TopicSummary(topic_id=30996, title="水区新帖", forum_slug="off-topic", forum_name="水区", created_ts=300.0),
+                        TopicSummary(topic_id=26449, title="重复帖", forum_slug="jobs", forum_name="职场", created_ts=150.0),
+                    ],
+                    total=239,
+                )
+            return TopicListPage(
+                topics=[
+                    TopicSummary(topic_id=26449, title="职场帖", forum_slug="jobs", forum_name="职场", created_ts=150.0),
+                ],
+                total=75,
+                next_cursor="next_tok",
+            )
+
+        with mock.patch.object(client_api, "fetch_topics", side_effect=_fake_fetch_topics):
+            merged = client_api.fetch_user_topics(65, limit=30)
+            self.assertEqual([t.topic_id for t in merged.topics], [30996, 26449])
+            self.assertEqual(merged.topics[0].forum_slug, "off-topic")
+            self.assertEqual(merged.total, 314)
+
+    def test_tui_user_profile_shows_water_topics_and_paginates(self) -> None:
+        from sb_cli.parsers import TopicListPage, TopicSummary, UserProfile
+        from sb_cli.tui import SBApp
+
+        app = SBApp(cfg=Config(cookie="__Host-bbs_session=tok123"))
+
+        prof = UserProfile(uid=65, username="MrBurger", topic_count=314, reply_count=3159, online=True)
+        p1 = TopicListPage(
+            topics=[
+                TopicSummary(topic_id=30996, title="水区帖1", forum_slug="off-topic", forum_name="水区", created_ts=300.0, last_reply_ts=300.0),
+                TopicSummary(topic_id=30995, title="水区帖2", forum_slug="off-topic", forum_name="水区", created_ts=290.0, last_reply_ts=290.0),
+            ],
+            next_cursor="/u/65/topics/page/2/#tabs",
+            source="user_topics",
+        )
+        p2 = TopicListPage(
+            topics=[
+                TopicSummary(topic_id=25485, title="第二页水区帖", forum_slug="off-topic", forum_name="水区", created_ts=100.0, last_reply_ts=100.0),
+            ],
+            next_cursor="",
+            source="user_topics",
+        )
+        calls: list[str] = []
+
+        def _fake_user_topics(uid: int, *, forum: str = "", cursor: str = "", limit: int = 30):
+            calls.append(cursor)
+            return p2 if "page/2" in cursor else p1
+
+        with (
+            mock.patch.object(app.client, "fetch_user", return_value=prof),
+            mock.patch.object(app.client, "fetch_user_topics", side_effect=_fake_user_topics),
+            mock.patch.object(app.client, "fetch_user_replies", return_value=([], 0, "")),
+        ):
+            app.open_user(65)
+            self.assertEqual(app.view, "user")
+            self.assertEqual([t.topic_id for t in app.user_topics], [30996, 30995])
+            self.assertEqual(app.user_topics_next_cursor, "/u/65/topics/page/2/#tabs")
+
+            # Render and verify clickable next-page button is registered
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf), mock.patch("shutil.get_terminal_size", return_value=os.terminal_size((110, 30))):
+                app.render()
+            next_regs = [r for r in app._click_regions if r.action == "user_next"]
+            self.assertEqual(len(next_regs), 1)
+
+            # Click next page
+            app._handle_mouse_click(next_regs[0].col_start, next_regs[0].row)
+            self.assertEqual(app.user_topics_page_idx, 1)
+            self.assertEqual([t.topic_id for t in app.user_topics], [25485])
+
+            # /prev returns to page 1
+            app._page_prev()
+            self.assertEqual(app.user_topics_page_idx, 0)
+            self.assertEqual([t.topic_id for t in app.user_topics], [30996, 30995])
+
+            # /page 2 jumps directly to /u/65/topics/page/2/#tabs
+            app._handle_page_cmd("2")
+            self.assertEqual(app.user_topics_page_idx, 1)
+            self.assertEqual([t.topic_id for t in app.user_topics], [25485])
+            self.assertIn("/u/65/topics/page/2/#tabs", calls)
+
 
 if __name__ == "__main__":
     unittest.main()

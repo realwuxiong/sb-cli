@@ -588,12 +588,20 @@ def cmd_user(args: argparse.Namespace) -> int:
         topics = None
         replies = None
         relations = None
+        next_cursor = ""
         if args.tab == "topics" and not profile.locked:
-            topics = client.fetch_topics(author=uid, cursor=args.cursor or "", limit=args.limit).topics
+            page = client.fetch_user_topics(
+                uid,
+                forum=getattr(args, "forum", "") or "",
+                cursor=args.cursor or "",
+                limit=args.limit,
+            )
+            topics = page.topics
+            next_cursor = page.next_cursor
         elif args.tab == "replies" and not profile.locked:
-            replies, _, _ = client.fetch_user_replies(uid, cursor=args.cursor or "", limit=args.limit)
+            replies, _, next_cursor = client.fetch_user_replies(uid, cursor=args.cursor or "", limit=args.limit)
         elif args.tab in ("followers", "following") and not profile.locked:
-            relations, _, _ = client.fetch_user_relations(uid, kind=args.tab, cursor=args.cursor or "", limit=args.limit)
+            relations, _, next_cursor = client.fetch_user_relations(uid, kind=args.tab, cursor=args.cursor or "", limit=args.limit)
     except SBError as exc:
         print(paint(f"错误: {exc}", Style.RED), file=sys.stderr)
         return 1
@@ -604,10 +612,11 @@ def cmd_user(args: argparse.Namespace) -> int:
             "topics": [t.to_dict() for t in topics] if topics is not None else None,
             "replies": [r.to_dict() for r in replies] if replies is not None else None,
             "relations": [u.to_dict() for u in relations] if relations is not None else None,
+            "next": next_cursor,
         }
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
-    print(render_user_profile(profile, topics=topics, replies=replies, relations=relations, tab=args.tab))
+    print(render_user_profile(profile, topics=topics, replies=replies, relations=relations, tab=args.tab, next_cursor=next_cursor))
     return 0
 
 
@@ -1220,6 +1229,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_user = sub.add_parser("user", aliases=["u"], help="查看用户资料、主题、回帖或关注/拉黑")
     p_user.add_argument("uid", type=int, help="用户 UID")
     p_user.add_argument("-t", "--tab", default="topics", choices=["profile", "topics", "replies", "followers", "following"], help="查看标签")
+    p_user.add_argument("-f", "--forum", default="", help="按版块筛选主题（如 off-topic / 水区）")
     p_user.add_argument("--follow", action="store_true", help="关注该用户")
     p_user.add_argument("--unfollow", action="store_true", help="取消关注")
     p_user.add_argument("--block", action="store_true", help="拉黑该用户")

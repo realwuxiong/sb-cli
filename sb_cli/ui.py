@@ -441,6 +441,7 @@ def render_user_profile(
     replies: list[UserReplySummary] | None = None,
     relations: list[UserBrief] | None = None,
     tab: str = "profile",
+    next_cursor: str = "",
 ) -> str:
     width = term_width()
     lines: list[str] = []
@@ -483,7 +484,7 @@ def render_user_profile(
     lines.append(paint("─" * width, Style.GRAY))
 
     if tab == "topics" and topics is not None:
-        lines.append(render_topic_list(topics, header=f"{profile.username} 的主题"))
+        lines.append(render_topic_list(topics, header=f"{profile.username} 的主题", next_cursor=next_cursor))
     elif tab == "replies" and replies is not None:
         lines.append(paint(f"{profile.username} 的回帖（{len(replies)} 条）", Style.BOLD, Style.CYAN))
         if not replies:
@@ -496,6 +497,8 @@ def render_user_profile(
                 f"{paint(f'(#{r.topic_id})', Style.GRAY)}  {paint(t_str, Style.DIM)}{paint(lit, Style.YELLOW)}"
             )
             lines.append(f"    {truncate_display(r.excerpt.replace(chr(10), ' '), max(30, width - 6))}")
+        if next_cursor:
+            lines.append(paint(f"  下一页: --cursor {next_cursor}", Style.DIM))
     elif tab in ("followers", "following") and relations is not None:
         lbl = "粉丝" if tab == "followers" else "关注"
         lines.append(paint(f"{profile.username} 的{lbl}（{len(relations)} 人）", Style.BOLD, Style.CYAN))
@@ -504,6 +507,8 @@ def render_user_profile(
         for u in relations:
             lv_s = f"Lv.{u.level}" if u.level is not None else ""
             lines.append(f"  {paint(f'UID {u.uid}', Style.GRAY)}  {paint(u.username, Style.BOLD, Style.GREEN)}  {paint(lv_s, Style.CYAN)}")
+        if next_cursor:
+            lines.append(paint(f"  下一页: --cursor {next_cursor}", Style.DIM))
     return "\n".join(lines)
 
 
